@@ -1,30 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="35.9 31.1 140 140" width="200" height="200" role="img" aria-label="An amoeba">
-  <!-- Line-drawn amoeba. Same kit as the app: black strokes on white, no fills,
-       no color, no gradients.
-
-       The membrane is a closed spline through r(a) = 1 + 0.20cos(3a+0.4)
-       + 0.085cos(5a+1.7) + 0.055cos(2a-0.9) about (100,100) at radius 56 —
-       three broad pseudopods, made unequal by the higher harmonics so it never
-       reads as a flower.
-
-       Interior features are placed with a clearance of at least 5 units from
-       that curve and 4 from each other, and are deliberately of differing sizes
-       and staggered heights: two similar circles level with one another read as
-       a pair of eyes. -->
-  <rect x="35.9" y="31.1" width="140" height="140" fill="#fff"/>
-  <g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
-    <!-- cell membrane -->
-    <path stroke-width="4.2" d="M 165.36 76.14 C 169.48 80.88, 170.50 89.37, 169.32 95.53 C 168.13 101.69, 162.08 108.06, 158.25 113.10 C 154.43 118.14, 150.01 121.78, 146.37 125.74 C 142.72 129.70, 140.12 133.77, 136.37 136.88 C 132.61 139.98, 128.19 142.40, 123.83 144.38 C 119.48 146.36, 114.96 146.81, 110.25 148.76 C 105.54 150.71, 101.21 153.94, 95.59 156.08 C 89.98 158.21, 82.44 162.19, 76.54 161.57 C 70.65 160.95, 63.43 157.38, 60.22 152.37 C 57.01 147.37, 57.25 137.84, 57.27 131.52 C 57.28 125.21, 60.80 119.25, 60.32 114.48 C 59.84 109.72, 57.17 107.47, 54.38 102.94 C 51.59 98.41, 45.47 93.07, 43.59 87.31 C 41.71 81.56, 41.30 74.00, 43.09 68.41 C 44.89 62.81, 49.90 57.80, 54.38 53.73 C 58.85 49.67, 64.42 46.20, 69.94 44.03 C 75.47 41.85, 81.85 39.86, 87.53 40.68 C 93.21 41.50, 99.56 45.29, 104.01 48.94 C 108.47 52.59, 110.84 59.45, 114.26 62.58 C 117.68 65.71, 119.47 66.95, 124.53 67.70 C 129.59 68.46, 137.79 65.69, 144.60 67.10 C 151.40 68.51, 161.24 71.40, 165.36 76.14 Z"/>
-    <!-- nucleus and nucleolus -->
-    <circle cx="112" cy="87" r="16" stroke-width="3.4"/>
-    <circle cx="112" cy="87" r="5.2" stroke-width="3"/>
-    <!-- vacuoles -->
-    <circle cx="79" cy="110" r="12" stroke-width="3.4"/>
-    <circle cx="104" cy="126" r="6.5" stroke-width="3.2"/>
-    <circle cx="129" cy="111" r="4" stroke-width="3"/>
-    <circle cx="87" cy="80" r="4.5" stroke-width="3"/>
-    <!-- granular cytoplasm -->
-    <circle cx="68" cy="90" r="2.2" stroke-width="2.6"/>
-    <circle cx="118" cy="123" r="2.2" stroke-width="2.6"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="An amoeba">
+  <!-- Cut-paper amoeba and two fronds, built from the shapes in art.js.
+       It stays inside the central circle that maskable icons are cropped to.
+       icon.png is this file at 512px. -->
+  <rect width="512" height="512" fill="#40548A"/><g transform="translate(40 640) rotate(-6) scale(1.5)"><g fill="none" stroke="#C78896" stroke-linecap="round" stroke-linejoin="round"><path d="M0 0L0.7 -23.6L2.9 -47.1L6.4 -70.7L11.1 -94.3L16.7 -117.9L22.9 -141.4L29.4 -165L35.9 -188.6L41.9 -212.1L47.1 -235.7L51.2 -259.3L53.8 -282.9L54.6 -306.4L53.4 -330" stroke-width="31.5"/><path d="M2.5 -43.6q-60.9 9.8 -98.2 -60.9" stroke-width="29"/><path d="M4.2 -56.8q60.9 9.8 98.2 -60.9" stroke-width="29"/><path d="M13.7 -105.8q-72.3 11.7 -116.6 -72.3" stroke-width="27.6"/><path d="M17 -119q72.3 11.7 116.6 -72.3" stroke-width="27.6"/><path d="M30.3 -168.1q-72.1 11.6 -116.2 -72.1" stroke-width="26.2"/><path d="M33.9 -181.3q72.1 11.6 116.2 -72.1" stroke-width="26.2"/><path d="M46 -230.4q-60.3 9.7 -97.3 -60.3" stroke-width="24.8"/><path d="M48.6 -243.6q60.3 9.7 97.3 -60.3" stroke-width="24.8"/><path d="M54.3 -292.6q-38.9 6.3 -62.7 -38.9" stroke-width="23.3"/><path d="M54.6 -305.8q38.9 6.3 62.7 -38.9" stroke-width="23.3"/></g></g><g transform="translate(486 640) rotate(4) scale(1.5)"><g fill="none" stroke="#64906F" stroke-linecap="round" stroke-linejoin="round"><path d="M0 0L-0.8 -25.7L-3.2 -51.4L-7 -77.1L-12.1 -102.9L-18.2 -128.6L-25 -154.3L-32.1 -180L-39.1 -205.7L-45.7 -231.4L-51.4 -257.1L-55.9 -282.9L-58.7 -308.6L-59.5 -334.3L-58.2 -360" stroke-width="31.5"/><path d="M-2.7 -47.5q-66.4 10.7 -107.1 -66.4" stroke-width="29"/><path d="M-4.6 -61.9q66.4 10.7 107.1 -66.4" stroke-width="29"/><path d="M-15 -115.5q-78.8 12.7 -127.2 -78.8" stroke-width="27.6"/><path d="M-18.5 -129.9q78.8 12.7 127.2 -78.8" stroke-width="27.6"/><path d="M-33 -183.4q-78.6 12.7 -126.8 -78.6" stroke-width="26.2"/><path d="M-37 -197.8q78.6 12.7 126.8 -78.6" stroke-width="26.2"/><path d="M-50.2 -251.3q-65.8 10.6 -106.1 -65.8" stroke-width="24.8"/><path d="M-53.1 -265.7q65.8 10.6 106.1 -65.8" stroke-width="24.8"/><path d="M-59.3 -319.2q-42.4 6.8 -68.4 -42.4" stroke-width="23.3"/><path d="M-59.5 -333.6q42.4 6.8 68.4 -42.4" stroke-width="23.3"/></g></g><g transform="translate(256 256) scale(2.75) rotate(-8) translate(-106 -101)"><path d="M165.4 76.1C169.5 80.9 170.5 89.4 169.3 95.5C168.1 101.7 162.1 108.1 158.3 113.1C154.4 118.1 150 121.8 146.4 125.7C142.7 129.7 140.1 133.8 136.4 136.9C132.6 140 128.2 142.4 123.8 144.4C119.5 146.4 115 146.8 110.3 148.8C105.5 150.7 101.2 153.9 95.6 156.1C90 158.2 82.4 162.2 76.5 161.6C70.7 161 63.4 157.4 60.2 152.4C57 147.4 57.3 137.8 57.3 131.5C57.3 125.2 60.8 119.3 60.3 114.5C59.8 109.7 57.2 107.5 54.4 102.9C51.6 98.4 45.5 93.1 43.6 87.3C41.7 81.6 41.3 74 43.1 68.4C44.9 62.8 49.9 57.8 54.4 53.7C58.9 49.7 64.4 46.2 69.9 44C75.5 41.9 81.9 39.9 87.5 40.7C93.2 41.5 99.6 45.3 104 48.9C108.5 52.6 110.8 59.5 114.3 62.6C117.7 65.7 119.5 67 124.5 67.7C129.6 68.5 137.8 65.7 144.6 67.1C151.4 68.5 161.2 71.4 165.4 76.1Z" fill="#FFFFFF"/><circle cx="112" cy="87" r="18" fill="#40548A"/><circle cx="112" cy="87" r="7" fill="#E9BE6A"/><circle cx="79" cy="110" r="13" fill="#AFCAD8"/><circle cx="104" cy="126" r="7" fill="#40548A"/><circle cx="129" cy="111" r="5" fill="#AFCAD8"/><circle cx="87" cy="78" r="6" fill="#AFCAD8"/><circle cx="66" cy="88" r="3.5" fill="#40548A"/></g>
 </svg>

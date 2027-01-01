@@ -16,19 +16,15 @@ const {
    ============================================================ */
 const SUITS = {
   hearts: {
-    glyph: '♥',
     red: true
   },
   diamonds: {
-    glyph: '♦',
     red: true
   },
   clubs: {
-    glyph: '♣',
     red: false
   },
   spades: {
-    glyph: '♠',
     red: false
   }
 };
@@ -396,9 +392,6 @@ function drawCards(deck, n) {
 function isRed(card) {
   return SUITS[card.suit].red;
 }
-function cardText(card) {
-  return card.rank + SUITS[card.suit].glyph;
-}
 function biomePrompts(cards) {
   if (!cards || cards.length < 2) return [];
   return [{
@@ -443,9 +436,6 @@ function creaturePrompts(roleKey, card) {
    to the far right, so each card plays each role exactly once. */
 function rotate(base, i) {
   return [base[i % 3], base[(i + 1) % 3], base[(i + 2) % 3]];
-}
-function biomeSummary(cards) {
-  return biomePrompts(cards).map(p => p.text).join(' · ');
 }
 
 /* ============================================================
@@ -544,21 +534,36 @@ function newRound(biome, base) {
 }
 
 /* ============================================================
-   EXPORT — a shareable PNG of one expedition's field journal.
-   Same two-pass measure/paint trick as the layout it's modelled on:
-   one code path runs without painting to size the canvas exactly.
+   EXPORT — a shareable PNG of one expedition's field journal, in the
+   same color bands as the journal screen.
+
+   Layout runs twice: once without painting to size the canvas, once for
+   real. Each band does the same in miniature, since its background has to
+   be filled before its contents are drawn.
    ============================================================ */
 const EXP = {
   W: 1000,
   PAD: 60,
-  ink: '#000',
-  red: '#c00'
-};
+  MAX_AREA: 16000000
+}; // iOS refuses canvases past ~16.7M pixels
+const DISPLAY = "'Chicle', 'Trebuchet MS', sans-serif";
+const BODY = "'Gabarito', 'Trebuchet MS', sans-serif";
 function expWrap(ctx, text, maxW) {
   const lines = [];
   for (const para of String(text || '').split('\n')) {
     let line = '';
-    for (const w of para.split(' ')) {
+    for (let w of para.split(' ')) {
+      // a single word wider than the column has to break somewhere
+      while (ctx.measureText(w).width > maxW && w.length > 1) {
+        let n = w.length - 1;
+        while (n > 1 && ctx.measureText(w.slice(0, n)).width > maxW) n--;
+        if (line) {
+          lines.push(line);
+          line = '';
+        }
+        lines.push(w.slice(0, n));
+        w = w.slice(n);
+      }
       const t = line ? line + ' ' + w : w;
       if (line && ctx.measureText(t).width > maxW) {
         lines.push(line);
@@ -569,139 +574,220 @@ function expWrap(ctx, text, maxW) {
   }
   return lines;
 }
-function expCard(ctx, x, y, card, draw) {
-  const W = 56,
-    H = 80;
-  if (draw) {
-    ctx.strokeStyle = EXP.ink;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(x + 1, y + 1, W - 2, H - 2);
-    ctx.fillStyle = isRed(card) ? EXP.red : EXP.ink;
-    ctx.font = 'bold 20px Arial, Helvetica, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(card.rank, x + W / 2, y + H / 2 - 11);
-    ctx.font = '22px Arial, Helvetica, sans-serif';
-    ctx.fillText(SUITS[card.suit].glyph, x + W / 2, y + H / 2 + 14);
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-  }
-  return W;
+
+/* The illustrations an export needs, keyed so paintExport can look them up. */
+function exportArt(rec) {
+  const list = [];
+  const add = (key, html, vb, w, h) => list.push({
+    key,
+    html,
+    vb,
+    w,
+    h
+  });
+  rec.rounds.forEach((r, ri) => {
+    const b = r.biome.cards;
+    add('scene' + ri, ART.scene(b[0].rank, b[1].suit), '0 0 390 420', 1000, 1077);
+    ART.biomeTiles(b).forEach((t, i) => add(`tile${ri}-${i}`, t.art, '-50 -50 100 100', 200, 200));
+    r.creatures.forEach((c, ci) => {
+      if (c.name) add(`hero${ri}-${ci}`, ART.hero(c.cards[0], isRed(c.cards[0])), '0 0 390 330', 1000, 846);
+    });
+  });
+  return list;
 }
 
-/* `imgs` maps a sketch data URL to its decoded Image (preloaded by
-   renderExport, since the two-pass layout can't await mid-paint). */
+/* `imgs` maps a sketch data URL or an exportArt key to its decoded Image
+   (preloaded by renderExport, since layout can't await mid-paint). */
 function paintExport(ctx, rec, imgs, measureOnly) {
   const {
       W,
       PAD
     } = EXP,
-    CW = W - 2 * PAD;
-  const draw = !measureOnly;
-  if (draw) {
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, W, ctx.canvas.height);
-  }
-  let y = PAD;
-  const line = () => {
-    if (draw) {
-      ctx.fillStyle = EXP.ink;
-      ctx.fillRect(PAD, y, CW, 2);
+    K = ART.K;
+  let y = 0,
+    draw = !measureOnly,
+    ink = K.white;
+  const band = (bg, color, body) => {
+    const y0 = y,
+      was = draw,
+      prev = ink;
+    ink = color;
+    if (was) {
+      draw = false;
+      body();
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, y0, W, y - y0 + 1); // +1 hides hairline seams
+      y = y0;
+      draw = true;
     }
-    y += 2;
+    body();
+    ink = prev;
   };
-  const text = (str, font, gap, lead) => {
+  const text = (str, font, lead, gap, opt = {}) => {
     if (!str) return;
+    const x = opt.x || PAD;
     ctx.font = font;
-    const lines = expWrap(ctx, str, CW);
+    const lines = expWrap(ctx, str, W - PAD - x);
     if (draw) {
-      ctx.fillStyle = EXP.ink;
+      ctx.fillStyle = opt.color || ink;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      lines.forEach((ln, k) => ctx.fillText(ln, PAD, y + lead * 0.78 + k * lead));
+      lines.forEach((ln, k) => ctx.fillText(ln, x, y + lead * .78 + k * lead));
     }
     y += lines.length * lead + (gap || 0);
   };
-  const cardRow = cards => {
-    if (draw) cards.forEach((c, i) => expCard(ctx, PAD + i * 70, y, c, true));
-    y += 80 + 16;
+  // the biggest size, up to max, at which a name's longest word still fits
+  const name = (str, max, color) => {
+    ctx.font = `100px ${DISPLAY}`;
+    const widest = Math.max(1, ...String(str).split(' ').map(w => ctx.measureText(w).width));
+    const size = Math.floor(Math.min(max, (W - 2 * PAD) * 100 / widest));
+    text(str, `${size}px ${DISPLAY}`, size * .9, 12, {
+      color
+    });
   };
-  /* The sketch pad is portrait, so at full column width a drawing would run
-     ~1300px tall and a four-drawing journal would be mostly paper. Bound the
-     height and center it instead; aspect ratio is preserved either way. */
-  const SKETCH_MAX_H = 560;
-  const sketchBlock = src => {
+  const card = (c, x, top, w, tilt) => {
+    if (!draw) return;
+    const h = w * 1.42,
+      color = isRed(c) ? K.red : K.navy;
+    ctx.save();
+    ctx.translate(x + w / 2, top + h / 2);
+    ctx.rotate(tilt * Math.PI / 180);
+    ctx.translate(-w / 2, -h / 2);
+    ctx.fillStyle = K.white;
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = `${w * .54}px ${DISPLAY}`;
+    ctx.fillText(c.rank, w * .09, w * .54);
+    ctx.translate(w * .65, h * .74);
+    ctx.scale(w * .0056, w * .0056);
+    ctx.fill(new Path2D(ART.SUIT[c.suit]));
+    ctx.restore();
+  };
+  const art = (key, x, top, w, h) => {
+    const img = imgs.get(key);
+    if (draw && img) ctx.drawImage(img, x, top, w, h);
+  };
+  const sketch = src => {
     const img = src ? imgs.get(src) : null;
     if (!img) return;
-    y += 8;
-    let sw = CW,
-      sh = Math.round(CW * img.height / img.width);
-    if (sh > SKETCH_MAX_H) {
-      sw = Math.round(SKETCH_MAX_H * img.width / img.height);
-      sh = SKETCH_MAX_H;
+    // older journals hold portrait drawings, so bound the height and center
+    let w = W,
+      h = Math.round(W * img.height / img.width);
+    if (h > 700) {
+      w = Math.round(700 * img.width / img.height);
+      h = 700;
     }
-    const sx = PAD + Math.round((CW - sw) / 2);
-    if (draw) {
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(img, sx, y, sw, sh);
-      ctx.strokeStyle = EXP.ink;
-      ctx.lineWidth = 2;
-      ctx.strokeRect(sx + 1, y + 1, sw - 2, sh - 2);
-    }
-    y += sh + 20;
-  };
-  text(rec.name, 'bold 40px Arial, Helvetica, sans-serif', 8, 46);
-  const speciesCount = rec.rounds.reduce((n, r) => n + r.creatures.filter(c => c.name).length, 0);
-  text(`Exquisite Biome · ${fmtDate(rec.createdAt)} · ${speciesCount} species`, '20px Arial, Helvetica, sans-serif', 22, 26);
-  line();
-  y += 26;
-  rec.rounds.forEach(r => {
-    line();
-    y += 26;
-    text('THE LAY OF THE LAND', 'bold 16px Arial, Helvetica, sans-serif', 12, 20);
-    cardRow(r.biome.cards);
-    biomePrompts(r.biome.cards).forEach(p => {
-      text(p.label.toUpperCase(), 'bold 15px Arial, Helvetica, sans-serif', 2, 18);
-      text(p.text, '20px Arial, Helvetica, sans-serif', 12, 28);
+    band(K.white, K.navy, () => {
+      if (draw) ctx.drawImage(img, (W - w) / 2, y, w, h);
+      y += h;
     });
-    text(r.biome.body, '20px Arial, Helvetica, sans-serif', 24, 28);
-    r.creatures.forEach(cr => {
-      if (!cr.name) return;
-      line();
-      y += 26;
-      text(cr.name, 'bold 28px Arial, Helvetica, sans-serif', 14, 34);
-      cardRow(cr.cards);
-      ROLES.forEach((role, i) => {
-        text(role.title.toUpperCase(), 'bold 15px Arial, Helvetica, sans-serif', 4, 18);
-        creaturePrompts(role.key, cr.cards[i]).forEach(p => text(p.text, 'italic 20px Arial, Helvetica, sans-serif', 6, 28));
-        text(cr.entries[role.key], '20px Arial, Helvetica, sans-serif', 18, 28);
-      });
-      if (cr.scene.body || cr.scene.frame) {
-        text('SCENE', 'bold 15px Arial, Helvetica, sans-serif', 4, 18);
-        if (cr.scene.frame) text(cr.scene.frame, 'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-        if (cr.scene.promptCard) text(`Scene prompt: ${SCENE_RANK[cr.scene.promptCard.rank]}`, 'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-        text(cr.scene.body, '20px Arial, Helvetica, sans-serif', 18, 28);
+  };
+  const body = `500 32px ${BODY}`,
+    bold = `700 29px ${BODY}`;
+  const species = rec.rounds.reduce((n, r) => n + r.creatures.filter(c => c.name).length, 0);
+  rec.rounds.forEach((r, ri) => {
+    const cards = r.biome.cards,
+      th = ART.biomeTheme(cards[0].rank, cards[1].suit);
+    band(th.bg, th.ink, () => {
+      y += 64;
+      name(ri === 0 ? rec.name : r.biome.name || rec.name, 230, th.title);
+      text(`Exquisite Biome · ${fmtDate(rec.createdAt)} · ${species} species`, `600 31px ${BODY}`, 42, 0);
+      // daytime skies are empty at the top, so the text can sit over them; night has stars
+      const tuck = th.night ? 0 : 190;
+      art('scene' + ri, 0, y - tuck, 1000, 1077);
+      y += 1077 - tuck;
+    });
+    band(K.navy, K.white, () => {
+      y += 48;
+      const tiles = ART.biomeTiles(cards),
+        prompts = biomePrompts(cards);
+      for (let row = 0; row < 2; row++) {
+        let h = 120;
+        for (let col = 0; col < 2; col++) {
+          const i = row * 2 + col,
+            x = PAD + col * 450;
+          // the time-of-day tile is navy, which would vanish on this band
+          if (draw) {
+            ctx.fillStyle = i === 3 ? K.blue : tiles[i].bg;
+            ctx.fillRect(x, y, 120, 120);
+          }
+          art(`tile${ri}-${i}`, x + 10, y + 10, 100, 100);
+          ctx.font = `600 31px ${BODY}`;
+          const lines = expWrap(ctx, prompts[i].text, 290);
+          const top = y + Math.max(0, (120 - lines.length * 38) / 2);
+          if (draw) {
+            ctx.fillStyle = ink;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'alphabetic';
+            lines.forEach((ln, k) => ctx.fillText(ln, x + 142, top + 29 + k * 38));
+          }
+          h = Math.max(h, lines.length * 38);
+        }
+        y += h + 24;
       }
-      sketchBlock(cr.sketch);
+      y += 16;
+      text(r.biome.body, body, 46, 0);
+      y += 48;
+    });
+    const named = r.creatures.filter(c => c.name).length;
+    r.creatures.forEach((cr, ci) => {
+      if (!cr.name) return;
+      band(K.blue, K.white, () => {
+        art(`hero${ri}-${ci}`, 0, y, 1000, 846);
+        y += 760;
+      });
+      band(K.navy, K.white, () => {
+        y += 52;
+        name(cr.name, 210, K.yellow);
+        text(`Species ${ci + 1} of ${named} from ${r.biome.name || rec.name}`, `600 31px ${BODY}`, 42, 44);
+      });
+      ROLES.forEach((role, i) => band(ROLE_BAND[role.key].bg, ROLE_BAND[role.key].ink, () => {
+        y += 50;
+        const top = y,
+          x = 250;
+        card(cr.cards[i], PAD, top, 142, [-4, 3, -3][i]);
+        text(role.title, bold, 38, 4, {
+          x
+        });
+        creaturePrompts(role.key, cr.cards[i]).forEach((p, k) => k === 0 ? splitPrompt(role.key, p.text).forEach((t, j) => j === 0 ? text(t, `58px ${DISPLAY}`, 56, 12, {
+          x
+        }) : text(t, bold, 38, 10, {
+          x
+        })) : text(p.text, bold, 38, 10, {
+          x
+        }));
+        y += 6;
+        text(cr.entries[role.key], body, 46, 0, {
+          x
+        });
+        y = Math.max(y, top + 202) + 50;
+      }));
+      if (cr.scene.body || cr.scene.frame) sceneBand(cr.scene, 'Nature in Motion', K.sky, K.navy, K.navy);
+      sketch(cr.sketch);
     });
     if (r.finalScene.body || r.finalScene.frame) {
-      line();
-      y += 26;
-      text('CREATURE COMFORTS', 'bold 16px Arial, Helvetica, sans-serif', 10, 20);
-      if (r.finalScene.frame) text(r.finalScene.frame, 'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-      if (r.finalScene.promptCard) text(`Scene prompt: ${SCENE_RANK[r.finalScene.promptCard.rank]}`, 'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-      text(r.finalScene.body, '20px Arial, Helvetica, sans-serif', 18, 28);
-      sketchBlock(r.finalScene.sketch);
+      sceneBand(r.finalScene, 'Creature Comforts', K.indigo, K.white, K.yellow);
+      sketch(r.finalScene.sketch);
     }
   });
-
-  // Journals saved before drawings moved into the flow carry one loose sketch.
-  if (rec.sketch) {
-    line();
-    y += 26;
-    sketchBlock(rec.sketch);
+  function sceneBand(sc, title, bg, color, titleColor) {
+    band(bg, color, () => {
+      y += 52;
+      text(title, `84px ${DISPLAY}`, 80, 10, {
+        color: titleColor
+      });
+      text(sc.frame, bold, 38, 8);
+      if (sc.promptCard) text(`Scene prompt: ${SCENE_RANK[sc.promptCard.rank]}`, bold, 38, 8);
+      y += 8;
+      text(sc.body, body, 46, 0);
+      y += 52;
+    });
   }
-  return y + PAD;
+  // Journals saved before drawings moved into the flow carry one loose sketch.
+  if (rec.sketch) sketch(rec.sketch);
+  return y;
 }
 
 /* Every sketch a record carries, in one list, so they can be decoded up front. */
@@ -717,103 +803,310 @@ function recordSketches(rec) {
   return out;
 }
 async function renderExport(rec) {
-  const srcs = recordSketches(rec);
   const imgs = new Map();
-  await Promise.all(srcs.map(src => new Promise(res => {
+  const load = (key, src) => new Promise(res => {
     const img = new Image();
     img.onload = () => {
-      imgs.set(src, img);
+      imgs.set(key, img);
       res();
     };
     img.onerror = () => res();
     img.src = src;
-  })));
+  });
+  // canvas text silently falls back unless the fonts are already loaded
+  const fonts = document.fonts ? [`58px ${DISPLAY}`, `500 32px ${BODY}`, `700 29px ${BODY}`].map(f => document.fonts.load(f).catch(() => {})) : [];
+  await Promise.all([...fonts, ...recordSketches(rec).map(src => load(src, src)), ...exportArt(rec).map(a => load(a.key, 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${a.w}" height="${a.h}" viewBox="${a.vb}">${a.html}</svg>`)))]);
   const measure = document.createElement('canvas');
   measure.width = measure.height = 1;
   const H = Math.ceil(paintExport(measure.getContext('2d'), rec, imgs, true));
+  const scale = Math.min(1, Math.sqrt(EXP.MAX_AREA / (EXP.W * H)));
   const canvas = document.createElement('canvas');
-  canvas.width = EXP.W;
-  canvas.height = H;
-  paintExport(canvas.getContext('2d'), rec, imgs, false);
+  canvas.width = Math.floor(EXP.W * scale);
+  canvas.height = Math.floor(H * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  paintExport(ctx, rec, imgs, false);
   return canvas;
 }
 
 /* ============================================================
    PRESENTATIONAL COMPONENTS
    ============================================================ */
+/* Color follows role everywhere: the writing screen for a card and that
+   card's band in the finished journal always match. */
+const ROLE_BAND = {
+  desc: {
+    bg: ART.K.yellow,
+    ink: ART.K.navy,
+    title: ART.K.navy,
+    plant: ART.K.sand
+  },
+  feature: {
+    bg: ART.K.pink,
+    ink: ART.K.navy,
+    title: ART.K.navy,
+    plant: ART.K.leaf
+  },
+  habits: {
+    bg: ART.K.green,
+    ink: ART.K.white,
+    title: ART.K.yellow,
+    plant: ART.K.leaf
+  }
+};
+const theme = (bg, ink = ART.K.white, title = ART.K.yellow) => ({
+  '--bg': bg,
+  '--ink': ink,
+  '--title': title
+});
+const THEMES = {
+  title: theme(ART.K.blue),
+  biomeDraw: theme(ART.K.pink, ART.K.navy, ART.K.navy),
+  creatureRow: theme(ART.K.green),
+  creatureName: theme(ART.K.blue),
+  sceneFrame: theme(ART.K.sky, ART.K.navy, ART.K.navy),
+  sceneEntry: theme(ART.K.sky, ART.K.navy, ART.K.navy),
+  rotate: theme(ART.K.plum),
+  finalIntro: theme(ART.K.indigo),
+  sketch: theme(ART.K.yellow, ART.K.navy, ART.K.navy),
+  archive: theme(ART.K.blue)
+};
+function biomeStyle(cards) {
+  const t = ART.biomeTheme(cards[0].rank, cards[1].suit);
+  return theme(t.bg, t.ink, t.title);
+}
+/* Which of the above a screen wears. App also uses it to color the page
+   behind the app and the browser's own bar. */
+function screenTheme(screen, round, creature, roleKey, rec) {
+  if (screen === 'biomeReveal' || screen === 'biomeEntry' || screen === 'biomeName') return biomeStyle(round.biome.cards);
+  if (screen === 'creatureEntry') {
+    const b = ROLE_BAND[roleKey];
+    return theme(b.bg, b.ink, b.title);
+  }
+  if (screen === 'creatureSketch' || screen === 'finalSketch') return THEMES.sketch;
+  if (screen === 'record' && rec) return biomeStyle(rec.rounds[0].biome.cards);
+  return THEMES[screen] || THEMES.archive;
+}
+function Art({
+  html,
+  vb = '-50 -50 100 100',
+  ...rest
+}) {
+  return /*#__PURE__*/React.createElement("svg", _extends({
+    "aria-hidden": "true",
+    viewBox: vb
+  }, rest, {
+    dangerouslySetInnerHTML: {
+      __html: html
+    }
+  }));
+}
+/* Headings have a fixed slot, so type shrinks until the longest word fits on
+   one line, and a bit further for long names. Sizes are for a 390px screen and
+   scale with it. */
+const measureCtx = document.createElement('canvas').getContext('2d');
+function fit(text, max) {
+  const s = String(text || '');
+  measureCtx.font = `100px ${DISPLAY}`;
+  const widest = Math.max(1, ...s.split(/\s+/).map(w => measureCtx.measureText(w).width));
+  let size = Math.min(max, 340 * 100 / widest);
+  if (s.length > 14) size = Math.min(size, max * .66);
+  return {
+    fontSize: `min(${(size / 3.9).toFixed(2)}vw, ${Math.floor(size * 1.23)}px)`
+  };
+}
+/* The first sentence of a habits prompt names the trait; it's set large and
+   the rest follows in body type. The wording is untouched either way. */
+function splitPrompt(roleKey, text) {
+  const i = text.indexOf('. ');
+  return roleKey === 'habits' && i > 0 ? [text.slice(0, i + 1), text.slice(i + 2)] : [text];
+}
 function Card({
   card,
   variant = '',
-  selected = false
+  tilt = 0
 }) {
-  const cls = ['card', variant];
+  const style = tilt ? {
+    '--tilt': tilt + 'deg'
+  } : undefined;
   if (!card) return /*#__PURE__*/React.createElement("div", {
-    className: cls.concat('back').join(' ')
-  });
-  if (isRed(card)) cls.push('red');
-  if (selected) cls.push('sel');
+    className: 'card back ' + variant,
+    style: style
+  }, /*#__PURE__*/React.createElement(Art, {
+    html: ART.cardBack,
+    vb: "-61 -86.6 122 173.2"
+  }));
   return /*#__PURE__*/React.createElement("div", {
-    className: cls.filter(Boolean).join(' ')
+    className: 'card ' + variant + (isRed(card) ? ' red' : ''),
+    style: style,
+    role: "img",
+    "aria-label": `${card.rank} of ${card.suit}`
   }, /*#__PURE__*/React.createElement("span", {
     className: "rk"
-  }, card.rank), /*#__PURE__*/React.createElement("span", {
-    className: "st"
-  }, SUITS[card.suit].glyph));
-}
-function Prompt({
-  label,
-  text
-}) {
-  return /*#__PURE__*/React.createElement("div", {
-    className: "prompt"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "label"
-  }, label), /*#__PURE__*/React.createElement("div", null, text));
-}
-
-/* Line-drawn house, same weight as the rest of the wireframe. Sized in the
-   markup so it scales with the chrome button rather than the font. */
-function HomeIcon() {
-  return /*#__PURE__*/React.createElement("svg", {
-    viewBox: "0 0 24 24",
-    width: "21",
-    height: "21",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: "1.8",
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    "aria-hidden": "true"
-  }, /*#__PURE__*/React.createElement("path", {
-    d: "M3 10.5 12 3l9 7.5"
-  }), /*#__PURE__*/React.createElement("path", {
-    d: "M5.5 9.2V20h13V9.2"
-  }), /*#__PURE__*/React.createElement("path", {
-    d: "M9.8 20v-5.6h4.4V20"
+  }, card.rank), /*#__PURE__*/React.createElement(Art, {
+    className: "st",
+    html: `<path d="${ART.SUIT[card.suit]}" fill="currentColor"/>`
   }));
 }
-function Chrome({
+const Icon = ({
+  d,
+  size = 26,
+  sw
+}) => /*#__PURE__*/React.createElement("svg", {
+  "aria-hidden": "true",
+  width: size,
+  height: size,
+  viewBox: "0 0 26 26"
+}, /*#__PURE__*/React.createElement("path", {
+  d: d,
+  fill: sw ? 'none' : 'currentColor',
+  stroke: sw ? 'currentColor' : 'none',
+  strokeWidth: sw
+}));
+const ICON = {
+  home: 'M13 2L25 13H22V24H16V16H10V24H4V13H1Z',
+  back: 'M12 3L2 13L12 23V17H24V9H12Z',
+  tick: 'M3.500 13.500L10 20L22.500 6.500',
+  close: 'M5 5L21 21M21 5L5 21',
+  pen: 'M18 2L24 8L9 23L2 24L3 17Z',
+  eraser: 'M15 3L24 12L14 22H7L2 17Z',
+  undo: 'M10 2L2 10L10 18V13C17 12 20 15 20 23H24C25 13 20 7 10 7Z'
+};
+const Tick = ({
+  size = 15,
+  color = ART.K.yellow
+}) => /*#__PURE__*/React.createElement("span", {
+  style: {
+    color
+  }
+}, /*#__PURE__*/React.createElement(Icon, {
+  d: ICON.tick,
+  size: size,
+  sw: 5.5
+}));
+
+/* Home or Back on the left, where you are in the middle, rules on the right. */
+function TopBar({
   onHome,
-  onHelp
+  onBack,
+  mid,
+  onHelp,
+  right
 }) {
-  // Both slots always render so space-between keeps Home left / Help right.
   return /*#__PURE__*/React.createElement("div", {
-    className: "chrome-bar"
-  }, onHome ? /*#__PURE__*/React.createElement("button", {
-    className: "chrome",
+    className: "topbar"
+  }, onBack ? /*#__PURE__*/React.createElement("button", {
+    className: "iconbtn",
+    "aria-label": "Go back",
+    onClick: onBack
+  }, /*#__PURE__*/React.createElement(Icon, {
+    d: ICON.back
+  })) : onHome ? /*#__PURE__*/React.createElement("button", {
+    className: "iconbtn",
     "aria-label": "Home",
     onClick: onHome
-  }, /*#__PURE__*/React.createElement(HomeIcon, null)) : /*#__PURE__*/React.createElement("span", {
-    className: "chrome-spacer",
+  }, /*#__PURE__*/React.createElement(Icon, {
+    d: ICON.home
+  })) : /*#__PURE__*/React.createElement("span", {
+    className: "iconbtn",
     "aria-hidden": "true"
-  }), onHelp ? /*#__PURE__*/React.createElement("button", {
-    className: "chrome",
+  }), /*#__PURE__*/React.createElement("div", null, mid), right || (onHelp ? /*#__PURE__*/React.createElement("button", {
+    className: "iconbtn",
     "aria-label": "Rules",
     onClick: onHelp
   }, "?") : /*#__PURE__*/React.createElement("span", {
-    className: "chrome-spacer",
+    className: "iconbtn",
     "aria-hidden": "true"
+  })));
+}
+function Plants({
+  a,
+  b
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "art"
+  }, /*#__PURE__*/React.createElement(Art, {
+    className: "plants",
+    vb: "0 0 390 420",
+    html: ART.plants(a, b)
   }));
+}
+function BiomeTiles({
+  cards,
+  onNavy
+}) {
+  const prompts = biomePrompts(cards);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "tiles"
+  }, ART.biomeTiles(cards).map((t, i) => /*#__PURE__*/React.createElement("div", {
+    key: i,
+    className: "tile"
+  }, /*#__PURE__*/React.createElement("i", {
+    style: {
+      background: onNavy && i === 3 ? ART.K.blue : t.bg
+    }
+  }, /*#__PURE__*/React.createElement(Art, {
+    html: t.art
+  })), /*#__PURE__*/React.createElement("span", null, prompts[i].text))));
+}
+/* One card's prompts. The first is the headline; anything after is body. */
+function Prompts({
+  roleKey,
+  card
+}) {
+  return creaturePrompts(roleKey, card).map((p, i) => {
+    const [head, rest] = splitPrompt(roleKey, p.text);
+    return /*#__PURE__*/React.createElement("div", {
+      key: i
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "label"
+    }, p.label), i === 0 ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("h2", null, head), rest && /*#__PURE__*/React.createElement("div", {
+      className: "rest"
+    }, rest)) : /*#__PURE__*/React.createElement("div", {
+      className: "rest",
+      style: {
+        marginTop: '2px'
+      }
+    }, p.text));
+  });
+}
+
+/* The rulebook text is one plain string; this only decides how each line is
+   set. All-caps lines are headings, "A. …" lines are table rows. */
+function RulesText() {
+  return ABOUT_TEXT.split('\n').map((ln, i) => {
+    if (!ln.trim()) return null;
+    if (i === 0) return null; // the overlay already has its title
+    if (ln === ln.toUpperCase() && /[A-Z]{3}/.test(ln)) return /*#__PURE__*/React.createElement("h2", {
+      key: i
+    }, ln[0] + ln.slice(1).toLowerCase());
+    const row = ln.match(/^(10|[2-9AJQK])\. (.*)$/);
+    if (row) return /*#__PURE__*/React.createElement("div", {
+      key: i,
+      className: "rank"
+    }, /*#__PURE__*/React.createElement("b", null, row[1]), /*#__PURE__*/React.createElement("span", null, row[2]));
+    const suit = ln.match(/^(Hearts|Diamonds|Clubs|Spades) - (.*)$/);
+    if (suit) {
+      const k = suit[1].toLowerCase();
+      return /*#__PURE__*/React.createElement("div", {
+        key: i,
+        className: "rank"
+      }, /*#__PURE__*/React.createElement("b", null, /*#__PURE__*/React.createElement("svg", {
+        role: "img",
+        "aria-label": suit[1],
+        viewBox: "-50 -50 100 100"
+      }, /*#__PURE__*/React.createElement("path", {
+        d: ART.SUIT[k],
+        fill: SUITS[k].red ? ART.K.red : ART.K.navy
+      }))), /*#__PURE__*/React.createElement("span", null, suit[2]));
+    }
+    if (/^(Rank|Suit|Red suit|Black suit) — /.test(ln)) return /*#__PURE__*/React.createElement("h3", {
+      key: i
+    }, ln);
+    return /*#__PURE__*/React.createElement("p", {
+      key: i
+    }, ln);
+  });
 }
 
 /* ============================================================
@@ -821,7 +1114,7 @@ function Chrome({
    ============================================================ */
 function App() {
   const [screen, setScreen] = useState('title');
-  const [overlay, setOverlay] = useState(null); // 'help' | 'home' | 'burn' | 'goback' | 'restart'
+  const [overlay, setOverlay] = useState(null); // 'help' | 'home' | 'burn' | 'goback' | 'newcard' | 'restart'
   const [archive, setArchive] = useState(loadArchive);
   const [session, setSession] = useState(null);
   const [saved, setSaved] = useState(loadSavedSession);
@@ -1108,133 +1401,188 @@ function App() {
   /* ============================================================
      SCREENS
      ============================================================ */
+  const look = screenTheme(screen, round, creature, roleKey, archive.find(r => r.id === viewId));
+  useEffect(() => {
+    document.documentElement.style.setProperty('--bg', look['--bg']);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', look['--bg']);
+  }, [look['--bg']]);
+  // each screen starts at its top, not wherever the last one was scrolled to
+  useEffect(() => {
+    document.getElementById('root').scrollTop = 0;
+  }, [screen, roleKey]);
+  const submitOnEnter = (ok, fn) => e => {
+    if (e.key === 'Enter' && ok) {
+      e.preventDefault();
+      fn();
+    }
+  };
   function Title() {
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
+      className: "screen",
+      style: look
     }, /*#__PURE__*/React.createElement("div", {
-      className: "center"
-    }, /*#__PURE__*/React.createElement("h1", null, "Exquisite Biome"), /*#__PURE__*/React.createElement("p", {
-      className: "meta"
-    }, "A game of speculative biology", /*#__PURE__*/React.createElement("br", null), "By Caro Asercion"), /*#__PURE__*/React.createElement("div", {
-      className: "btn-stack",
+      className: "title-head"
+    }, /*#__PURE__*/React.createElement("h1", null, "Exquisite", /*#__PURE__*/React.createElement("br", null), "Biome")), /*#__PURE__*/React.createElement("div", {
+      className: "title-stage"
+    }, /*#__PURE__*/React.createElement(Art, {
+      vb: "0 262 390 428",
+      preserveAspectRatio: "xMidYMax meet",
+      html: ART.title
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "title-panel"
+    }, /*#__PURE__*/React.createElement("p", null, "A game of speculative biology", /*#__PURE__*/React.createElement("br", null), "By Caro Asercion"), saved && /*#__PURE__*/React.createElement("button", {
+      className: "btn yellow block",
       style: {
-        marginTop: '16px'
-      }
-    }, saved ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+        minHeight: '64px',
+        fontSize: '36px'
+      },
       onClick: resume
-    }, "Resume expedition"), /*#__PURE__*/React.createElement("button", {
-      className: "btn",
+    }, "Resume expedition"), /*#__PURE__*/React.createElement("div", {
+      className: "btn-row"
+    }, saved ? /*#__PURE__*/React.createElement("button", {
+      className: "btn white main",
+      style: {
+        fontSize: '30px'
+      },
       onClick: () => setOverlay('restart')
-    }, "Start over")) : /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+    }, "Start over") : /*#__PURE__*/React.createElement("button", {
+      className: "btn yellow main",
       onClick: startNew
     }, "Begin"), /*#__PURE__*/React.createElement("button", {
-      className: "btn",
+      className: "btn pink",
       onClick: () => {
         setToast(null);
         setScreen('archive');
       }
-    }, "Archive"))), /*#__PURE__*/React.createElement(Chrome, {
-      onHelp: help
-    }));
+    }, "Archive"), /*#__PURE__*/React.createElement("button", {
+      className: "btn white q",
+      "aria-label": "Rules",
+      onClick: help
+    }, "?"))));
   }
   function BiomeDraw() {
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "center"
-    }, /*#__PURE__*/React.createElement("h2", null, "The Lay of the Land"), /*#__PURE__*/React.createElement("p", null, "Draw two cards. These are your biome cards, which you will use to frame the environment in which your creatures dwell."), /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
-      style: {
-        margin: '8px 0'
-      }
-    }, /*#__PURE__*/React.createElement(Card, {
-      variant: "lg"
-    }), /*#__PURE__*/React.createElement(Card, {
-      variant: "lg"
-    })), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
-      onClick: drawBiome
-    }, "Draw two cards")), /*#__PURE__*/React.createElement(Chrome, {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(Plants, {
+      a: ART.K.leaf,
+      b: ART.K.rose
+    }), /*#__PURE__*/React.createElement(TopBar, {
       onHome: onHome,
       onHelp: help
-    }));
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
+      style: {
+        paddingTop: '10px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit('Land', 78)
+    }, "The Lay of the Land"), /*#__PURE__*/React.createElement("p", {
+      className: "lede"
+    }, "Draw two cards. These are your biome cards, which you will use to frame the environment in which your creatures dwell.")), /*#__PURE__*/React.createElement("div", {
+      className: "hand",
+      style: {
+        justifyContent: 'center',
+        margin: 'clamp(20px, 5vh, 44px) 0 40px'
+      }
+    }, /*#__PURE__*/React.createElement(Card, {
+      variant: "lg",
+      tilt: -6
+    }), /*#__PURE__*/React.createElement(Card, {
+      variant: "lg",
+      tilt: 5
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act",
+      onClick: drawBiome
+    }, "Draw two cards")));
   }
   function BiomeReveal() {
     const cards = round.biome.cards;
+    const [env, ...facts] = biomePrompts(cards).map(p => p.text);
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      onHome: onHome,
+      mid: "Your biome",
+      onHelp: help
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad",
+      style: {
+        paddingTop: '10px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit(env, 112)
+    }, env), /*#__PURE__*/React.createElement("div", {
+      className: "facts",
+      style: {
+        marginTop: '14px'
+      }
     }, /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
-      style: {
-        marginBottom: '16px'
-      }
-    }, cards.map((c, i) => /*#__PURE__*/React.createElement("div", {
+      className: "lines"
+    }, facts.map((f, i) => /*#__PURE__*/React.createElement("div", {
+      key: i
+    }, f))), /*#__PURE__*/React.createElement("div", {
+      className: "hand"
+    }, cards.map((c, i) => /*#__PURE__*/React.createElement("button", {
       key: i,
-      className: "card-slot",
-      style: {
-        width: 'auto'
-      }
+      className: "draw-slot",
+      "aria-label": `Redraw the ${c.rank} of ${c.suit}`,
+      onClick: () => redrawBiomeCard(i)
     }, /*#__PURE__*/React.createElement(Card, {
       card: c,
-      variant: "lg"
-    }), /*#__PURE__*/React.createElement("button", {
-      className: "btn small",
-      onClick: () => redrawBiomeCard(i)
-    }, "Redraw")))), /*#__PURE__*/React.createElement("div", {
-      className: "box"
-    }, biomePrompts(cards).map((p, i) => /*#__PURE__*/React.createElement(Prompt, _extends({
-      key: i
-    }, p)))), /*#__PURE__*/React.createElement("p", {
-      className: "meta"
-    }, "Some of these prompts may overlap, contradict each other, or raise further questions. What does the dry season look like in this wetland? What is a \u201Chigh-altitude shoreline\u201D? If you don\u2019t have an answer, make something up."), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions"
-    }, /*#__PURE__*/React.createElement("span", null), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      variant: "sm",
+      tilt: i ? 4 : -4
+    }), /*#__PURE__*/React.createElement("span", null, "Redraw")))))), /*#__PURE__*/React.createElement("div", {
+      className: "scene"
+    }, /*#__PURE__*/React.createElement(Art, {
+      vb: "0 0 390 420",
+      html: ART.scene(cards[0].rank, cards[1].suit)
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act",
       onClick: () => {
         setDraft(round.biome.body);
         setScreen('biomeEntry');
       }
-    }, "Describe the biome")), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+    }, "Describe the biome")));
   }
   function BiomeEntry() {
     const cards = round.biome.cards;
+    const env = biomePrompts(cards)[0].text;
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "entry-head"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
-      style: {
-        justifyContent: 'flex-start',
-        marginBottom: '8px'
-      }
-    }, cards.map((c, i) => /*#__PURE__*/React.createElement(Card, {
-      key: i,
-      card: c,
-      variant: "sm"
-    }))), biomePrompts(cards).map((p, i) => /*#__PURE__*/React.createElement("div", {
-      key: i,
-      className: "meta"
-    }, p.text))), /*#__PURE__*/React.createElement("textarea", {
-      className: "field",
-      placeholder: "Describe this environment...",
-      value: draft,
-      autoFocus: true,
-      onChange: e => setDraft(e.target.value)
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions"
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "btn",
-      onClick: () => {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      mid: "Your biome",
+      onBack: () => {
         if (draft !== round.biome.body) setOverlay('goback');else setScreen('biomeReveal');
       }
-    }, "Go back"), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
+      style: {
+        paddingTop: '10px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit(env, 76)
+    }, env), /*#__PURE__*/React.createElement(BiomeTiles, {
+      cards: cards
+    }), /*#__PURE__*/React.createElement("p", {
+      className: "meta"
+    }, "Some of these prompts may overlap, contradict each other, or raise further questions. What does the dry season look like in this wetland? What is a \u201Chigh-altitude shoreline\u201D? If you don\u2019t have an answer, make something up.")), /*#__PURE__*/React.createElement("textarea", {
+      className: "field",
+      "aria-label": "Describe this environment",
+      placeholder: "Describe this environment...",
+      value: draft,
+      onChange: e => setDraft(e.target.value)
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act",
       onClick: () => {
         const v = draft;
         edit((s, r) => {
@@ -1246,304 +1594,418 @@ function App() {
     }, "Save")));
   }
   function BiomeName() {
-    const valid = draft.trim().length > 0;
+    const valid = draft.trim().length > 0,
+      cards = round.biome.cards;
+    const go = () => {
+      const v = draft.trim();
+      edit((s, r) => {
+        r.biome.name = v;
+      });
+      setDraft('');
+      setScreen('creatureRow');
+    };
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "center"
-    }, /*#__PURE__*/React.createElement("h2", null, "Give this biome a name."), /*#__PURE__*/React.createElement("p", {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      onBack: () => {
+        setDraft(round.biome.body);
+        setScreen('biomeEntry');
+      },
+      onHelp: help
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
+      style: {
+        paddingTop: '10px',
+        paddingBottom: '24px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", null, "Give this biome a name."), /*#__PURE__*/React.createElement("p", {
       className: "meta"
     }, "Used to file this expedition in the archive."), /*#__PURE__*/React.createElement("input", {
       className: "name-field",
+      "aria-label": "Name",
       maxLength: NAME_LIMIT,
       value: draft,
       placeholder: "Name",
-      onChange: e => setDraft(e.target.value)
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "btn-stack",
-      style: {
-        marginTop: '8px'
-      }
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      autoCapitalize: "words",
+      autoComplete: "off",
+      enterKeyHint: "done",
+      onChange: e => setDraft(e.target.value),
+      onKeyDown: submitOnEnter(valid, go)
+    }), /*#__PURE__*/React.createElement("button", {
+      className: "btn block",
       disabled: !valid,
-      onClick: () => {
-        const v = draft.trim();
-        edit((s, r) => {
-          r.biome.name = v;
-        });
-        setDraft('');
-        setScreen('creatureRow');
-      }
-    }, "Continue"), /*#__PURE__*/React.createElement("button", {
-      className: "btn",
-      onClick: () => {
-        setDraft(round.biome.body);
-        setScreen('biomeEntry');
-      }
-    }, "Go back"))), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+      onClick: go
+    }, "Continue")), /*#__PURE__*/React.createElement("div", {
+      className: "scene"
+    }, /*#__PURE__*/React.createElement(Art, {
+      vb: "0 0 390 420",
+      html: ART.scene(cards[0].rank, cards[1].suit)
+    })));
   }
   function CreatureRow() {
     const allDone = ROLES.every(r => creature.done[r.key]);
-    const n = round.creatureIndex + 1;
+    const started = ROLES.some(r => creature.done[r.key]);
+    const place = round.biome.name || biomePrompts(round.biome.cards)[0].text;
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
+      className: "screen",
+      style: look
     }, /*#__PURE__*/React.createElement("div", {
-      className: "step"
-    }, "Creature ", n, " of 3"), /*#__PURE__*/React.createElement("div", {
-      className: "box tight"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, "Biome"), /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, round.biome.name ? round.biome.name + ' — ' : '', biomeSummary(round.biome.cards))), /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
+      className: "art"
+    }, /*#__PURE__*/React.createElement(Art, {
+      className: "plants",
+      vb: "0 0 390 420",
+      html: ART.place('translate(370 410) rotate(-18)', ART.frond(330, 5, 30, ART.K.moss, -.2)) + ART.place('translate(10 470) rotate(12)', ART.frond(300, 5, 30, ART.K.moss, .2))
+    })), /*#__PURE__*/React.createElement(TopBar, {
+      onHome: onHome,
+      mid: `Creature ${round.creatureIndex + 1} of 3`,
+      onHelp: help
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad",
       style: {
-        margin: '16px 0'
+        paddingTop: '10px'
       }
-    }, ROLES.map((role, i) => /*#__PURE__*/React.createElement("div", {
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: {
+        ...fit(place, 66),
+        marginBottom: '14px'
+      }
+    }, place), /*#__PURE__*/React.createElement(BiomeTiles, {
+      cards: round.biome.cards
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "row3",
+      style: {
+        marginTop: '48px'
+      }
+    }, ROLES.map((role, i) => /*#__PURE__*/React.createElement("button", {
       key: role.key,
-      className: "card-slot"
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "slot-tap",
+      className: "slot",
       onClick: () => openRole(role.key)
     }, /*#__PURE__*/React.createElement(Card, {
       card: creature.cards[i],
-      selected: creature.done[role.key]
+      tilt: [-5, 2, 6][i]
     }), /*#__PURE__*/React.createElement("span", {
       className: "slot-label"
-    }, role.title), /*#__PURE__*/React.createElement("span", {
-      className: "slot-state"
-    }, creature.done[role.key] ? '✓ written' : 'tap to write'))))), /*#__PURE__*/React.createElement("p", {
-      className: "meta"
+    }, role.title), creature.done[role.key] ? /*#__PURE__*/React.createElement("span", {
+      className: "pill done"
+    }, /*#__PURE__*/React.createElement(Tick, null), "Written") : /*#__PURE__*/React.createElement("span", {
+      className: "pill"
+    }, "Write")))), !started && /*#__PURE__*/React.createElement("p", {
+      className: "meta pad",
+      style: {
+        marginTop: '26px'
+      }
     }, "Each card has one or more prompts that correspond to its suit or rank. Respond to them in whichever order you please."), /*#__PURE__*/React.createElement("div", {
       className: "grow"
     }), /*#__PURE__*/React.createElement("div", {
-      className: "stack"
+      className: "actions"
     }, /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      className: 'act' + (allDone ? '' : ' wait'),
       disabled: !allDone,
       onClick: () => {
         setDraft(creature.name || '');
         setScreen('creatureName');
       }
-    }, allDone ? 'Name this species' : 'Answer all three cards to continue')), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+    }, allDone ? 'Name this species' : 'Answer all three cards to continue')));
   }
   function CreatureEntry() {
     const p = ROLES.findIndex(r => r.key === roleKey);
     const role = ROLES[p];
     const card = creature.cards[p];
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen"
+      className: "screen",
+      style: look
     }, /*#__PURE__*/React.createElement("div", {
-      className: "entry-head"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "row",
-      style: {
-        marginBottom: '8px'
-      }
-    }, /*#__PURE__*/React.createElement(Card, {
-      card: card,
-      variant: "sm"
-    }), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
-      className: "label",
-      style: {
-        marginBottom: 0
-      }
-    }, role.title), /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, "Card ", p + 1, " of 3"))), creaturePrompts(roleKey, card).map((pr, i) => /*#__PURE__*/React.createElement(Prompt, _extends({
-      key: i
-    }, pr))), /*#__PURE__*/React.createElement("button", {
-      className: "btn small",
-      style: {
-        marginTop: '8px'
-      },
-      onClick: () => redrawCreatureCard(p)
-    }, "Draw a different card")), /*#__PURE__*/React.createElement("textarea", {
-      className: "field",
-      placeholder: "Respond to the prompts...",
-      value: draft,
-      autoFocus: true,
-      onChange: e => setDraft(e.target.value)
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions"
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "btn",
-      onClick: () => {
+      className: "art"
+    }, /*#__PURE__*/React.createElement(Art, {
+      className: "entry-art",
+      vb: "0 0 390 300",
+      html: ART.place('translate(360 290) rotate(-10)', ART.frond(230, 5, 22, ROLE_BAND[roleKey].plant, -.2)) + ART.place('translate(264 168) scale(1.95) rotate(4)', ART.promptArt(roleKey, card.rank, isRed(card)))
+    })), /*#__PURE__*/React.createElement(TopBar, {
+      mid: `Card ${p + 1} of 3`,
+      onBack: () => {
         if (draft !== creature.entries[roleKey]) setOverlay('goback');else {
           setRoleKey(null);
           setScreen('creatureRow');
         }
       }
-    }, "Go back"), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "entry-card"
+    }, /*#__PURE__*/React.createElement(Card, {
+      card: card,
+      variant: "lg",
+      tilt: -5
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "pad prompts"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "sr"
+    }, role.title), /*#__PURE__*/React.createElement(Prompts, {
+      roleKey: roleKey,
+      card: card
+    })), /*#__PURE__*/React.createElement("textarea", {
+      className: "field",
+      "aria-label": "Respond to the prompts",
+      placeholder: "Respond to the prompts...",
+      value: draft,
+      onChange: e => setDraft(e.target.value)
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act minor",
+      onClick: () => draft.trim() ? setOverlay('newcard') : redrawCreatureCard(p)
+    }, "New card"), /*#__PURE__*/React.createElement("button", {
+      className: "act",
       onClick: saveRole
     }, "Save")));
   }
   function CreatureName() {
     const valid = draft.trim().length > 0;
+    const go = () => {
+      const v = draft.trim();
+      edit((s, r) => {
+        r.creatures[r.creatureIndex].name = v;
+      });
+      setDraft('');
+      openScene('creature');
+    };
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "center"
-    }, /*#__PURE__*/React.createElement("h2", null, "Give this species a name."), /*#__PURE__*/React.createElement("div", {
-      className: "card-row"
-    }, creature.cards.map((c, i) => /*#__PURE__*/React.createElement(Card, {
-      key: i,
-      card: c,
-      variant: "sm"
-    }))), /*#__PURE__*/React.createElement("input", {
-      className: "name-field",
-      maxLength: NAME_LIMIT,
-      value: draft,
-      placeholder: "Name",
-      onChange: e => setDraft(e.target.value)
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "btn-stack",
-      style: {
-        marginTop: '8px'
-      }
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
-      disabled: !valid,
-      onClick: () => {
-        const v = draft.trim();
-        edit((s, r) => {
-          r.creatures[r.creatureIndex].name = v;
-        });
-        setDraft('');
-        openScene('creature');
-      }
-    }, "Continue"), /*#__PURE__*/React.createElement("button", {
-      className: "btn",
-      onClick: () => {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      mid: `Creature ${round.creatureIndex + 1} of 3`,
+      onHelp: help,
+      onBack: () => {
         setDraft('');
         setScreen('creatureRow');
       }
-    }, "Go back"))), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
+      style: {
+        paddingTop: '10px',
+        paddingBottom: '20px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", null, "Give this species a name."), /*#__PURE__*/React.createElement("div", {
+      className: "hand",
+      style: {
+        margin: '6px 0 8px'
+      }
+    }, creature.cards.map((c, i) => /*#__PURE__*/React.createElement(Card, {
+      key: i,
+      card: c,
+      variant: "md",
+      tilt: [-4, 2, 5][i]
+    }))), /*#__PURE__*/React.createElement("input", {
+      className: "name-field",
+      "aria-label": "Name",
+      maxLength: NAME_LIMIT,
+      value: draft,
+      placeholder: "Name",
+      autoCapitalize: "words",
+      autoComplete: "off",
+      enterKeyHint: "done",
+      onChange: e => setDraft(e.target.value),
+      onKeyDown: submitOnEnter(valid, go)
+    }), /*#__PURE__*/React.createElement("button", {
+      className: "btn yellow block",
+      disabled: !valid,
+      onClick: go
+    }, "Continue")), /*#__PURE__*/React.createElement("div", {
+      className: "scene",
+      style: {
+        flexBasis: 'min(78vw, 370px)'
+      }
+    }, /*#__PURE__*/React.createElement(Art, {
+      vb: "0 0 390 330",
+      html: ART.hero(creature.cards[0], isRed(creature.cards[0]))
+    })));
   }
   function FinalIntro() {
-    const named = round.creatures.filter(c => c.name).map(c => c.name);
+    const named = round.creatures.filter(c => c.name);
+    const tint = [[ART.K.yellow, 'desc'], [ART.K.pink, 'feature'], [ART.K.green, 'habits']];
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "center"
-    }, /*#__PURE__*/React.createElement("h2", null, "Creature Comforts"), /*#__PURE__*/React.createElement("p", null, "Frame one final scene of these creatures coexisting alongside each other. This is your chance to really play with the ways these creatures interact."), /*#__PURE__*/React.createElement("div", {
-      className: "box",
-      style: {
-        width: '100%',
-        textAlign: 'left'
-      }
-    }, named.map((n, i) => /*#__PURE__*/React.createElement("div", {
-      key: i
-    }, n))), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
-      onClick: () => openScene('final')
-    }, "Frame the scene")), /*#__PURE__*/React.createElement(Chrome, {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
       onHome: onHome,
       onHelp: help
-    }));
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
+      style: {
+        paddingTop: '10px',
+        paddingBottom: '28px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit('Creature', 92)
+    }, "Creature Comforts"), /*#__PURE__*/React.createElement("p", {
+      className: "lede"
+    }, "Frame one final scene of these creatures coexisting alongside each other. This is your chance to really play with the ways these creatures interact.")), named.map((c, i) => /*#__PURE__*/React.createElement("div", {
+      key: i,
+      className: "band",
+      style: {
+        '--b': tint[i % 3][0],
+        '--i': i % 3 === 2 ? ART.K.white : ART.K.navy,
+        alignItems: 'center',
+        flex: '1 0 auto'
+      }
+    }, /*#__PURE__*/React.createElement(Art, {
+      style: {
+        width: '78px',
+        height: '78px',
+        flex: '0 0 auto'
+      },
+      html: ART.promptArt('desc', c.cards[0].rank, false, tint[i % 3][1])
+    }), /*#__PURE__*/React.createElement("h2", {
+      className: "txt"
+    }, c.name))), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act",
+      onClick: () => openScene('final')
+    }, "Frame the scene")));
   }
   function SceneFrame() {
     const isFinal = sceneTarget === 'final';
     const target = isFinal ? round.finalScene : creature.scene;
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("h2", null, isFinal ? 'Creature Comforts' : 'Nature in Motion'), !isFinal && /*#__PURE__*/React.createElement("p", null, "Now you will play out a brief scene, highlighting this creature\u2019s features and traits in more detail."), /*#__PURE__*/React.createElement("p", null, "Establish the frame for this scene. What is the lens through which you\u2019re watching this creature\u2019s life?"), /*#__PURE__*/React.createElement("div", {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      mid: isFinal ? 'The final scene' : creature.name,
+      onHelp: help,
+      onBack: () => setScreen(isFinal ? 'finalIntro' : 'creatureRow')
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
       style: {
-        marginTop: '12px'
+        paddingTop: '10px',
+        paddingBottom: '24px'
       }
-    }, FRAMES.map((f, i) => /*#__PURE__*/React.createElement("button", {
-      key: i,
-      className: 'option' + (target.frame === f ? ' on' : ''),
-      onClick: () => setFrame(f)
-    }, f))), /*#__PURE__*/React.createElement("div", {
-      className: "box"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, "Scene prompt (optional)"), target.promptCard ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit('Comforts', 76)
+    }, isFinal ? 'Creature Comforts' : 'Nature in Motion'), !isFinal && /*#__PURE__*/React.createElement("p", null, "Now you will play out a brief scene, highlighting this creature\u2019s features and traits in more detail."), /*#__PURE__*/React.createElement("p", null, "Establish the frame for this scene. What is the lens through which you\u2019re watching this creature\u2019s life?"), /*#__PURE__*/React.createElement("div", {
+      className: "options"
+    }, FRAMES.map((f, i) => {
+      const on = target.frame === f;
+      return /*#__PURE__*/React.createElement("button", {
+        key: i,
+        className: 'option' + (on ? ' on' : ''),
+        "aria-pressed": on,
+        onClick: () => setFrame(f)
+      }, /*#__PURE__*/React.createElement("span", {
+        className: "pic"
+      }, /*#__PURE__*/React.createElement(Art, {
+        html: ART.FRAME_ART[i]
+      })), /*#__PURE__*/React.createElement("span", {
+        className: "what"
+      }, f), /*#__PURE__*/React.createElement("span", {
+        className: "tick"
+      }, on && /*#__PURE__*/React.createElement(Tick, {
+        size: 24
+      })));
+    }))), /*#__PURE__*/React.createElement("div", {
+      className: "panel",
+      style: {
+        background: ART.K.pink,
+        flex: '1 0 auto'
+      }
+    }, /*#__PURE__*/React.createElement("h3", null, "Scene prompt (optional)"), target.promptCard ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("button", {
       className: 'option' + (target.usePrompt ? ' on' : ''),
+      "aria-pressed": target.usePrompt,
       onClick: toggleScenePrompt
-    }, /*#__PURE__*/React.createElement("span", {
-      className: "row",
-      style: {
-        gap: '10px'
-      }
     }, /*#__PURE__*/React.createElement(Card, {
       card: target.promptCard,
       variant: "sm"
-    }), /*#__PURE__*/React.createElement("span", null, SCENE_RANK[target.promptCard.rank]))), /*#__PURE__*/React.createElement("button", {
-      className: "btn small",
+    }), /*#__PURE__*/React.createElement("span", {
+      className: "what",
       style: {
-        marginTop: '10px'
-      },
+        fontSize: '21px'
+      }
+    }, SCENE_RANK[target.promptCard.rank]), /*#__PURE__*/React.createElement("span", {
+      className: "tick"
+    }, target.usePrompt && /*#__PURE__*/React.createElement(Tick, {
+      size: 24
+    }))), /*#__PURE__*/React.createElement("button", {
+      className: "btn small",
       onClick: drawScenePrompt
-    }, "Draw a different card")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("p", {
-      className: "meta"
-    }, "If you need a scene prompt, draw one additional card and use the rank as extra inspiration. (Don\u2019t worry about the suit.)"), /*#__PURE__*/React.createElement("button", {
+    }, "Draw a different card")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("p", null, "If you need a scene prompt, draw one additional card and use the rank as extra inspiration. (Don\u2019t worry about the suit.)"), /*#__PURE__*/React.createElement("button", {
       className: "btn small",
-      style: {
-        marginTop: '10px'
-      },
       onClick: drawScenePrompt
     }, "Draw a scene prompt"))), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions"
+      className: "actions"
     }, /*#__PURE__*/React.createElement("button", {
-      className: "btn",
-      onClick: () => setScreen(isFinal ? 'finalIntro' : 'creatureRow')
-    }, "Go back"), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      className: 'act' + (target.frame ? '' : ' wait'),
+      style: target.frame ? undefined : {
+        background: ART.K.blue
+      },
       disabled: !target.frame,
       onClick: () => {
         setDraft(target.body);
         setScreen('sceneEntry');
       }
-    }, "Write the scene")), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+    }, target.frame ? 'Write the scene' : 'Choose a frame to continue')));
   }
   function SceneEntry() {
     const isFinal = sceneTarget === 'final';
     const target = isFinal ? round.finalScene : creature.scene;
+    const title = isFinal ? 'All three species' : creature.name;
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "entry-head"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, isFinal ? 'All three species' : creature.name), /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, target.frame), target.promptCard && target.usePrompt && /*#__PURE__*/React.createElement("div", {
-      className: "meta",
-      style: {
-        marginTop: '6px'
-      }
-    }, "Scene prompt: ", SCENE_RANK[target.promptCard.rank], " (", cardText(target.promptCard), ")")), /*#__PURE__*/React.createElement("textarea", {
-      className: "field",
-      placeholder: "Play out the scene...",
-      value: draft,
-      autoFocus: true,
-      onChange: e => setDraft(e.target.value)
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions"
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "btn",
-      onClick: () => {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      mid: isFinal ? 'Creature Comforts' : 'Nature in Motion',
+      onBack: () => {
         if (draft !== target.body) setOverlay('goback');else setScreen('sceneFrame');
       }
-    }, "Go back"), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
+      style: {
+        paddingTop: '10px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit(title, 76)
+    }, title), /*#__PURE__*/React.createElement("div", {
+      className: "facts",
+      style: {
+        justifyContent: 'flex-start',
+        alignItems: 'center'
+      }
+    }, /*#__PURE__*/React.createElement(Art, {
+      style: {
+        width: '58px',
+        height: '58px',
+        flex: '0 0 auto'
+      },
+      html: ART.FRAME_ART[Math.max(0, FRAMES.indexOf(target.frame))]
+    }), /*#__PURE__*/React.createElement("p", {
+      style: {
+        fontWeight: 600,
+        lineHeight: 1.25
+      }
+    }, target.frame)), target.promptCard && target.usePrompt && /*#__PURE__*/React.createElement("div", {
+      className: "facts",
+      style: {
+        justifyContent: 'flex-start',
+        alignItems: 'center',
+        gap: '16px'
+      }
+    }, /*#__PURE__*/React.createElement("span", {
+      style: {
+        marginLeft: '4px'
+      }
+    }, /*#__PURE__*/React.createElement(Card, {
+      card: target.promptCard,
+      variant: "sm"
+    })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
+      className: "label"
+    }, "Scene prompt"), /*#__PURE__*/React.createElement("h3", null, SCENE_RANK[target.promptCard.rank])))), /*#__PURE__*/React.createElement("textarea", {
+      className: "field",
+      "aria-label": "Play out the scene",
+      placeholder: "Play out the scene...",
+      value: draft,
+      onChange: e => setDraft(e.target.value)
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act",
       onClick: saveScene
     }, "Save")));
   }
@@ -1551,78 +2013,129 @@ function App() {
     const before = creature.cards;
     const after = rotate(round.base, round.creatureIndex + 1);
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("h2", null, "Natural Selection"), /*#__PURE__*/React.createElement("p", null, "Move your left-most creature card to the far right, so that the cards are arranged in a new order. These same cards can be used, in their new order, to come up with another creature."), /*#__PURE__*/React.createElement("div", {
-      className: "box"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, "Before"), /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      onHome: onHome,
+      onHelp: help
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad stack",
       style: {
-        justifyContent: 'flex-start'
+        paddingTop: '10px',
+        paddingBottom: '26px'
       }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit('Selection', 92)
+    }, "Natural Selection"), /*#__PURE__*/React.createElement("p", null, "Move your left-most creature card to the far right, so that the cards are arranged in a new order. These same cards can be used, in their new order, to come up with another creature.")), /*#__PURE__*/React.createElement("div", {
+      className: "pad",
+      style: {
+        background: ART.K.pink,
+        color: ART.K.navy,
+        paddingTop: '18px',
+        paddingBottom: '24px'
+      }
+    }, /*#__PURE__*/React.createElement("h3", {
+      style: {
+        marginBottom: '12px'
+      }
+    }, "Before"), /*#__PURE__*/React.createElement("div", {
+      className: "order"
     }, before.map((c, i) => /*#__PURE__*/React.createElement(Card, {
       key: i,
       card: c,
-      variant: "sm"
-    }))), /*#__PURE__*/React.createElement("div", {
-      className: "label",
+      tilt: i === 0 ? -7 : 0
+    })))), /*#__PURE__*/React.createElement("div", {
+      className: "pad",
       style: {
-        marginTop: '12px'
+        background: ART.K.yellow,
+        color: ART.K.navy,
+        paddingTop: '18px',
+        paddingBottom: '24px'
+      }
+    }, /*#__PURE__*/React.createElement("h3", {
+      style: {
+        marginBottom: '12px'
       }
     }, "After"), /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
+      className: "order"
+    }, after.map((c, i) => /*#__PURE__*/React.createElement("div", {
+      key: i
+    }, /*#__PURE__*/React.createElement("div", {
       style: {
-        justifyContent: 'flex-start'
+        display: 'flex',
+        justifyContent: 'center'
       }
-    }, after.map((c, i) => /*#__PURE__*/React.createElement(Card, {
-      key: i,
+    }, /*#__PURE__*/React.createElement(Card, {
       card: c,
-      variant: "sm"
-    })))), /*#__PURE__*/React.createElement("p", null, "As you create this new animal, consider how it coexists with the previous species. Are they predator and prey? Do they have a symbiotic relationship? Do they ignore each other, or compete for territory?"), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions"
-    }, /*#__PURE__*/React.createElement("span", null), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      tilt: i === 2 ? 7 : 0
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "slot-label"
+    }, ROLES[i].title))))), /*#__PURE__*/React.createElement("p", {
+      className: "pad",
+      style: {
+        paddingTop: '24px',
+        paddingBottom: '28px'
+      }
+    }, "As you create this new animal, consider how it coexists with the previous species. Are they predator and prey? Do they have a symbiotic relationship? Do they ignore each other, or compete for territory?"), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act",
       onClick: advanceCreature
-    }, "Continue")), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+    }, "Continue")));
   }
   function Archive() {
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen with-chrome"
-    }, /*#__PURE__*/React.createElement("h2", null, "Archive"), archive.length === 0 ? /*#__PURE__*/React.createElement("div", {
-      className: "center"
-    }, /*#__PURE__*/React.createElement("p", {
-      className: "empty"
-    }, "No expeditions yet."), /*#__PURE__*/React.createElement("button", {
-      className: "btn small",
-      onClick: requestRestore
-    }, "Restore archive")) : /*#__PURE__*/React.createElement(React.Fragment, null, archive.map(r => {
+      className: "screen",
+      style: look
+    }, archive.length === 0 && /*#__PURE__*/React.createElement(Plants, {
+      a: ART.K.leaf,
+      b: ART.K.rose
+    }), /*#__PURE__*/React.createElement(TopBar, {
+      onHome: onHome,
+      onHelp: help
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "pad",
+      style: {
+        paddingTop: '10px',
+        paddingBottom: '20px'
+      }
+    }, /*#__PURE__*/React.createElement("h1", {
+      style: fit('Archive', 112)
+    }, "Archive"), archive.length === 0 && /*#__PURE__*/React.createElement("p", {
+      className: "lede",
+      style: {
+        marginTop: '14px'
+      }
+    }, "No expeditions yet.")), archive.map(r => {
       const species = r.rounds.reduce((n, x) => n + x.creatures.filter(c => c.name).length, 0);
+      const b = r.rounds[0].biome.cards,
+        t = ART.biomeTheme(b[0].rank, b[1].suit);
       return /*#__PURE__*/React.createElement("button", {
         key: r.id,
-        className: "archive-item",
+        className: "band ar-item",
+        style: {
+          '--b': t.bg,
+          '--i': t.ink
+        },
         onClick: () => {
           setViewId(r.id);
           setScreen('record');
         }
-      }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("strong", null, r.name)), /*#__PURE__*/React.createElement("div", {
+      }, /*#__PURE__*/React.createElement("span", {
+        className: "thumb"
+      }, /*#__PURE__*/React.createElement(Art, {
+        vb: "0 0 390 420",
+        html: ART.scene(b[0].rank, b[1].suit)
+      })), /*#__PURE__*/React.createElement("span", {
+        className: "txt"
+      }, /*#__PURE__*/React.createElement("h3", {
+        style: {
+          color: t.title
+        }
+      }, r.name), /*#__PURE__*/React.createElement("span", {
         className: "meta"
-      }, fmtDate(r.createdAt), " \xB7 ", species, " ", species === 1 ? 'species' : 'species'));
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "row center-row",
-      style: {
-        marginTop: '12px'
-      }
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "btn small",
-      onClick: exportArchive
-    }, "Save archive"), /*#__PURE__*/React.createElement("button", {
-      className: "btn small",
-      onClick: requestRestore
-    }, "Restore"))), /*#__PURE__*/React.createElement("input", {
+      }, fmtDate(r.createdAt), " \xB7 ", species, " species")));
+    }), /*#__PURE__*/React.createElement("input", {
       ref: restoreInputRef,
       type: "file",
       accept: ".json,application/json",
@@ -1631,128 +2144,178 @@ function App() {
       },
       onChange: onRestoreFile
     }), toast && /*#__PURE__*/React.createElement("div", {
-      className: "toast"
+      className: "toast",
+      role: "status"
     }, /*#__PURE__*/React.createElement("span", null, toast), /*#__PURE__*/React.createElement("button", {
+      className: "iconbtn",
       "aria-label": "Dismiss",
       onClick: () => setToast(null)
-    }, "\u2715")), /*#__PURE__*/React.createElement(Chrome, {
-      onHome: onHome,
-      onHelp: help
-    }));
+    }, /*#__PURE__*/React.createElement(Icon, {
+      d: ICON.close,
+      size: 18,
+      sw: 4
+    }))), /*#__PURE__*/React.createElement("div", {
+      className: "actions"
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "act minor",
+      style: {
+        flex: 1,
+        background: ART.K.pink,
+        color: ART.K.navy
+      },
+      onClick: requestRestore
+    }, archive.length ? 'Restore' : 'Restore archive'), archive.length > 0 && /*#__PURE__*/React.createElement("button", {
+      className: "act",
+      style: {
+        fontSize: '28px'
+      },
+      onClick: exportArchive
+    }, "Save archive")));
   }
   function Record() {
     const rec = archive.find(r => r.id === viewId);
     if (!rec) return Archive();
+    const scenePart = (sc, title, bg, ink, tc) => /*#__PURE__*/React.createElement("div", {
+      className: "panel",
+      style: {
+        background: bg,
+        color: ink,
+        alignItems: 'stretch',
+        gap: '8px'
+      }
+    }, /*#__PURE__*/React.createElement("h2", {
+      style: {
+        color: tc
+      }
+    }, title), /*#__PURE__*/React.createElement("div", {
+      className: "label"
+    }, sc.frame), sc.promptCard && /*#__PURE__*/React.createElement("div", {
+      className: "label"
+    }, "Scene prompt: ", SCENE_RANK[sc.promptCard.rank]), /*#__PURE__*/React.createElement("p", {
+      className: "body-text selectable"
+    }, sc.body));
     return /*#__PURE__*/React.createElement("div", {
-      className: "screen"
-    }, /*#__PURE__*/React.createElement("button", {
-      className: "close-x",
-      "aria-label": "Close",
-      onClick: () => setScreen('archive')
-    }, "\u2715"), /*#__PURE__*/React.createElement("h1", null, rec.name), /*#__PURE__*/React.createElement("p", {
-      className: "meta"
-    }, fmtDate(rec.createdAt)), rec.rounds.map((r, ri) => /*#__PURE__*/React.createElement("div", {
-      key: ri
-    }, /*#__PURE__*/React.createElement("hr", {
-      className: "divider"
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, "The lay of the land"), /*#__PURE__*/React.createElement("div", {
-      className: "card-row",
-      style: {
-        justifyContent: 'flex-start',
-        margin: '8px 0'
-      }
-    }, r.biome.cards.map((c, i) => /*#__PURE__*/React.createElement(Card, {
-      key: i,
-      card: c,
-      variant: "sm"
-    }))), biomePrompts(r.biome.cards).map((p, i) => /*#__PURE__*/React.createElement("div", {
-      key: i,
-      className: "meta"
-    }, p.text)), /*#__PURE__*/React.createElement("p", {
-      className: "body-text selectable",
-      style: {
-        marginTop: '8px'
-      }
-    }, r.biome.body), r.creatures.filter(c => c.name).map((cr, ci) => /*#__PURE__*/React.createElement("div", {
-      key: ci
-    }, /*#__PURE__*/React.createElement("hr", {
-      className: "divider"
-    }), /*#__PURE__*/React.createElement("h2", null, cr.name), ROLES.map((role, i) => /*#__PURE__*/React.createElement("div", {
-      key: role.key,
-      className: "box"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "row",
-      style: {
-        marginBottom: '8px'
-      }
-    }, /*#__PURE__*/React.createElement(Card, {
-      card: cr.cards[i],
-      variant: "sm"
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "label",
-      style: {
-        marginBottom: 0
-      }
-    }, role.title)), creaturePrompts(role.key, cr.cards[i]).map((p, k) => /*#__PURE__*/React.createElement("div", {
-      key: k,
-      className: "meta"
-    }, p.text)), /*#__PURE__*/React.createElement("p", {
-      className: "body-text selectable",
-      style: {
-        marginTop: '8px'
-      }
-    }, cr.entries[role.key]))), cr.scene.body && /*#__PURE__*/React.createElement("div", {
-      className: "box"
-    }, /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, "Scene"), /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, cr.scene.frame), cr.scene.promptCard && /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, "Scene prompt: ", SCENE_RANK[cr.scene.promptCard.rank]), /*#__PURE__*/React.createElement("p", {
-      className: "body-text selectable",
-      style: {
-        marginTop: '8px'
-      }
-    }, cr.scene.body)), cr.sketch && /*#__PURE__*/React.createElement("img", {
-      className: "sketch-img",
-      src: cr.sketch,
-      alt: 'Drawing of ' + cr.name
-    }))), r.finalScene.body && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("hr", {
-      className: "divider"
-    }), /*#__PURE__*/React.createElement("div", {
-      className: "label"
-    }, "Creature comforts"), /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, r.finalScene.frame), r.finalScene.promptCard && /*#__PURE__*/React.createElement("div", {
-      className: "meta"
-    }, "Scene prompt: ", SCENE_RANK[r.finalScene.promptCard.rank]), /*#__PURE__*/React.createElement("p", {
-      className: "body-text selectable",
-      style: {
-        marginTop: '8px'
-      }
-    }, r.finalScene.body), r.finalScene.sketch && /*#__PURE__*/React.createElement("img", {
-      className: "sketch-img",
-      src: r.finalScene.sketch,
-      alt: "Drawing of the coexistence scene"
-    })))), rec.sketch && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("hr", {
-      className: "divider"
-    }), /*#__PURE__*/React.createElement("img", {
+      className: "screen",
+      style: look
+    }, /*#__PURE__*/React.createElement(TopBar, {
+      onBack: () => setScreen('archive'),
+      right: /*#__PURE__*/React.createElement("button", {
+        className: "share",
+        disabled: sharing,
+        onClick: () => shareRecord(rec)
+      }, "Share")
+    }), rec.rounds.map((r, ri) => {
+      const named = r.creatures.filter(c => c.name),
+        b = r.biome.cards;
+      const place = r.biome.name || rec.name;
+      return /*#__PURE__*/React.createElement("div", {
+        key: ri,
+        style: ri ? {
+          ...biomeStyle(b),
+          background: 'var(--bg)',
+          color: 'var(--ink)'
+        } : undefined
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "pad",
+        style: {
+          paddingTop: '10px'
+        }
+      }, /*#__PURE__*/React.createElement("h1", {
+        style: fit(ri ? place : rec.name, 112)
+      }, ri ? place : rec.name), /*#__PURE__*/React.createElement("p", {
+        className: "lede",
+        style: {
+          marginTop: '10px',
+          fontWeight: 600
+        }
+      }, fmtDate(rec.createdAt))), /*#__PURE__*/React.createElement("div", {
+        className: "scene",
+        style: {
+          aspectRatio: ART.biomeTheme(b[0].rank, b[1].suit).night ? '390/420' : '390/360'
+        }
+      }, /*#__PURE__*/React.createElement(Art, {
+        vb: "0 0 390 420",
+        html: ART.scene(b[0].rank, b[1].suit)
+      })), /*#__PURE__*/React.createElement("div", {
+        className: "panel",
+        style: {
+          background: ART.K.navy,
+          color: ART.K.white,
+          alignItems: 'stretch',
+          gap: '16px'
+        }
+      }, /*#__PURE__*/React.createElement(BiomeTiles, {
+        cards: b,
+        onNavy: true
+      }), r.biome.body && /*#__PURE__*/React.createElement("p", {
+        className: "body-text selectable"
+      }, r.biome.body)), named.map((cr, ci) => /*#__PURE__*/React.createElement("div", {
+        key: ci
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "hero"
+      }, /*#__PURE__*/React.createElement(Art, {
+        vb: "0 0 390 330",
+        html: ART.hero(cr.cards[0], isRed(cr.cards[0]))
+      })), /*#__PURE__*/React.createElement("div", {
+        className: "nameband"
+      }, /*#__PURE__*/React.createElement("h2", {
+        style: fit(cr.name, 104)
+      }, cr.name), /*#__PURE__*/React.createElement("p", null, "Species ", ci + 1, " of ", named.length, " from ", place)), ROLES.map((role, i) => /*#__PURE__*/React.createElement("div", {
+        key: role.key,
+        className: "band",
+        style: {
+          '--b': ROLE_BAND[role.key].bg,
+          '--i': ROLE_BAND[role.key].ink
+        }
+      }, /*#__PURE__*/React.createElement(Card, {
+        card: cr.cards[i],
+        variant: "md",
+        tilt: [-4, 3, -3][i]
+      }), /*#__PURE__*/React.createElement("div", {
+        className: "txt"
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "label"
+      }, role.title), creaturePrompts(role.key, cr.cards[i]).map((p, k) => {
+        const [head, rest] = splitPrompt(role.key, p.text);
+        return k === 0 ? /*#__PURE__*/React.createElement("div", {
+          key: k
+        }, /*#__PURE__*/React.createElement("h3", null, head), rest && /*#__PURE__*/React.createElement("div", {
+          className: "label",
+          style: {
+            marginTop: '5px'
+          }
+        }, rest)) : /*#__PURE__*/React.createElement("div", {
+          key: k,
+          className: "label"
+        }, p.text);
+      }), /*#__PURE__*/React.createElement("p", {
+        className: "body-text selectable"
+      }, cr.entries[role.key])))), cr.scene.body && scenePart(cr.scene, 'Nature in Motion', ART.K.sky, ART.K.navy, ART.K.navy), cr.sketch && /*#__PURE__*/React.createElement("img", {
+        className: "sketch-img",
+        src: cr.sketch,
+        alt: 'Drawing of ' + cr.name
+      }))), r.finalScene.body && scenePart(r.finalScene, 'Creature Comforts', ART.K.indigo, ART.K.white, ART.K.yellow), r.finalScene.body && r.finalScene.sketch && /*#__PURE__*/React.createElement("img", {
+        className: "sketch-img",
+        src: r.finalScene.sketch,
+        alt: "Drawing of the coexistence scene"
+      }));
+    }), rec.sketch && /*#__PURE__*/React.createElement("img", {
       className: "sketch-img",
       src: rec.sketch,
       alt: "Sketch from this expedition"
-    })), /*#__PURE__*/React.createElement("div", {
-      className: "entry-actions",
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "actions",
       style: {
-        marginTop: '20px'
+        position: 'static'
       }
     }, /*#__PURE__*/React.createElement("button", {
-      className: "btn",
+      className: "act minor",
+      style: {
+        flex: 1
+      },
       onClick: () => setOverlay('burn')
     }, "Burn journal"), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      className: "act",
       disabled: sharing,
       onClick: () => shareRecord(rec)
     }, "Share")));
@@ -1762,26 +2325,39 @@ function App() {
   function Overlay() {
     if (overlay === 'help') {
       return /*#__PURE__*/React.createElement("div", {
-        className: "overlay"
-      }, /*#__PURE__*/React.createElement("button", {
-        className: "close-x",
+        className: "overlay help",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": "Rules"
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "help-top"
+      }, "Exquisite Biome", /*#__PURE__*/React.createElement("button", {
+        className: "iconbtn",
         "aria-label": "Close",
         onClick: () => setOverlay(null)
-      }, "\u2715"), /*#__PURE__*/React.createElement("div", {
-        className: "help-body selectable"
-      }, ABOUT_TEXT));
+      }, /*#__PURE__*/React.createElement(Icon, {
+        d: ICON.close,
+        size: 22,
+        sw: 4
+      }))), /*#__PURE__*/React.createElement("div", {
+        className: "help-body"
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "help-in selectable"
+      }, /*#__PURE__*/React.createElement(RulesText, null))));
     }
     const box = (text, danger, onYes) => /*#__PURE__*/React.createElement("div", {
-      className: "overlay confirm"
+      className: "overlay confirm",
+      role: "dialog",
+      "aria-modal": "true"
     }, /*#__PURE__*/React.createElement("div", {
       className: "confirm-box"
     }, /*#__PURE__*/React.createElement("p", null, text), /*#__PURE__*/React.createElement("div", {
-      className: "btn-stack"
+      className: "stack"
     }, /*#__PURE__*/React.createElement("button", {
-      className: "btn",
+      className: "btn white block",
       onClick: onYes
     }, danger), /*#__PURE__*/React.createElement("button", {
-      className: "btn primary",
+      className: "btn block",
       onClick: () => setOverlay(null)
     }, "Nevermind"))));
     if (overlay === 'home') return box('Go home? Your expedition is saved and you can resume it from the title screen.', 'Go home', () => {
@@ -1796,6 +2372,10 @@ function App() {
       startNew();
     });
     if (overlay === 'burn') return box('Are you sure? This journal will be gone for good.', 'Yes, burn it', () => burnRecord(viewId));
+    if (overlay === 'newcard') return box('Draw a different card? What you wrote here will be lost.', 'Draw a card', () => {
+      setOverlay(null);
+      redrawCreatureCard(ROLES.findIndex(r => r.key === roleKey));
+    });
     if (overlay === 'goback') return box('Leave without saving? This entry will be lost.', 'Leave', () => {
       setOverlay(null);
       if (screen === 'creatureEntry') {
@@ -2007,11 +2587,31 @@ function SketchScreen({
     repaint();
   }
   const dirty = count > 0;
+  const toolBtn = (key, label, d) => /*#__PURE__*/React.createElement("button", {
+    className: 'tool-btn' + (tool === key ? ' active' : ''),
+    "aria-pressed": tool === key,
+    onClick: () => setTool(key)
+  }, /*#__PURE__*/React.createElement(Icon, {
+    d: d,
+    size: 18
+  }), label);
   return /*#__PURE__*/React.createElement("div", {
-    className: "screen with-chrome"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "sketch-wrap"
-  }, /*#__PURE__*/React.createElement("h2", null, title), /*#__PURE__*/React.createElement("div", {
+    className: "screen",
+    style: THEMES.sketch
+  }, /*#__PURE__*/React.createElement(Plants, {
+    a: ART.K.sand
+  }), /*#__PURE__*/React.createElement(TopBar, {
+    onHome: onHome,
+    onHelp: onHelp
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "pad",
+    style: {
+      paddingTop: '10px',
+      paddingBottom: '24px'
+    }
+  }, /*#__PURE__*/React.createElement("h1", {
+    style: fit(title, 84)
+  }, title)), /*#__PURE__*/React.createElement("div", {
     className: "sketch-paper"
   }, /*#__PURE__*/React.createElement("canvas", {
     ref: canvasRef,
@@ -2022,28 +2622,29 @@ function SketchScreen({
     onPointerLeave: up
   })), /*#__PURE__*/React.createElement("div", {
     className: "sketch-tools"
-  }, /*#__PURE__*/React.createElement("button", {
-    className: 'tool-btn' + (tool === 'pen' ? ' active' : ''),
-    onClick: () => setTool('pen')
-  }, "Pen"), /*#__PURE__*/React.createElement("button", {
-    className: 'tool-btn' + (tool === 'eraser' ? ' active' : ''),
-    onClick: () => setTool('eraser')
-  }, "Eraser"), /*#__PURE__*/React.createElement("button", {
+  }, toolBtn('pen', 'Pen', ICON.pen), toolBtn('eraser', 'Eraser', ICON.eraser), /*#__PURE__*/React.createElement("button", {
     className: "tool-btn",
     disabled: !dirty,
     onClick: undo
-  }, "Undo"))), /*#__PURE__*/React.createElement("div", {
-    className: "entry-actions"
+  }, /*#__PURE__*/React.createElement(Icon, {
+    d: ICON.undo,
+    size: 18
+  }), "Undo")), /*#__PURE__*/React.createElement("div", {
+    className: "grow"
+  }), /*#__PURE__*/React.createElement("div", {
+    className: "actions"
   }, /*#__PURE__*/React.createElement("button", {
-    className: "btn",
+    className: "act minor",
     onClick: () => onDone(null)
   }, "Skip"), /*#__PURE__*/React.createElement("button", {
-    className: "btn primary",
+    className: 'act' + (dirty ? '' : ' wait'),
+    style: dirty ? undefined : {
+      background: ART.K.navy,
+      opacity: 1
+    },
     disabled: !dirty,
     onClick: () => dirty && onDone(canvasRef.current.toDataURL('image/png'))
-  }, "Add")), /*#__PURE__*/React.createElement(Chrome, {
-    onHome: onHome,
-    onHelp: onHelp
-  }));
+  }, dirty ? 'Add' : 'Draw to add it')));
 }
 ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));
+
