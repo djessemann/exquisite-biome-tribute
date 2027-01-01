@@ -2,13 +2,18 @@
    The app shell is precached, so after the first visit the app works fully
    offline. Bump VERSION whenever a shell asset changes, or clients keep
    serving the old cached copy. */
-const VERSION = 'eb-v9';
+const VERSION = 'eb-v10';
 const SHELL = [
   './',
   './index.html',
+  './art.js',
   './app.js',
   './vendor/react.production.min.js',
   './vendor/react-dom.production.min.js',
+  './fonts/chicle-latin.woff2',
+  './fonts/chicle-latin-ext.woff2',
+  './fonts/gabarito-latin.woff2',
+  './fonts/gabarito-latin-ext.woff2',
   './manifest.webmanifest',
   './icons/icon.png',
   './icons/icon.svg',
@@ -16,7 +21,11 @@ const SHELL = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(VERSION).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting())
+    // 'reload' skips the browser's HTTP cache, which could otherwise hand a new
+    // version the previous app.js
+    caches.open(VERSION)
+      .then((cache) => cache.addAll(SHELL.map((url) => new Request(url, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
   );
 });
 

@@ -10,10 +10,10 @@ const { useState, useEffect, useRef } = React;
    had to become a solo one (noted at each site).
    ============================================================ */
 const SUITS = {
-  hearts:   { glyph:'♥', red:true  },
-  diamonds: { glyph:'♦', red:true  },
-  clubs:    { glyph:'♣', red:false },
-  spades:   { glyph:'♠', red:false },
+  hearts:   { red:true },
+  diamonds: { red:true },
+  clubs:    { red:false },
+  spades:   { red:false },
 };
 const SUIT_ORDER = ['hearts','diamonds','clubs','spades'];
 const RANK_ORDER = ['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
@@ -376,7 +376,6 @@ function drawCards(deck, n){
   return [out, d];
 }
 function isRed(card){ return SUITS[card.suit].red; }
-function cardText(card){ return card.rank + SUITS[card.suit].glyph; }
 
 function biomePrompts(cards){
   if(!cards || cards.length < 2) return [];
@@ -408,9 +407,6 @@ function creaturePrompts(roleKey, card){
    to the far right, so each card plays each role exactly once. */
 function rotate(base, i){
   return [base[i % 3], base[(i + 1) % 3], base[(i + 2) % 3]];
-}
-function biomeSummary(cards){
-  return biomePrompts(cards).map(p => p.text).join(' · ');
 }
 
 /* ============================================================
@@ -477,17 +473,29 @@ function newRound(biome, base){
 }
 
 /* ============================================================
-   EXPORT — a shareable PNG of one expedition's field journal.
-   Same two-pass measure/paint trick as the layout it's modelled on:
-   one code path runs without painting to size the canvas exactly.
+   EXPORT — a shareable PNG of one expedition's field journal, in the
+   same color bands as the journal screen.
+
+   Layout runs twice: once without painting to size the canvas, once for
+   real. Each band does the same in miniature, since its background has to
+   be filled before its contents are drawn.
    ============================================================ */
-const EXP = { W: 1000, PAD: 60, ink:'#000', red:'#c00' };
+const EXP = { W:1000, PAD:60, MAX_AREA:16000000 };   // iOS refuses canvases past ~16.7M pixels
+const DISPLAY = "'Chicle', 'Trebuchet MS', sans-serif";
+const BODY = "'Gabarito', 'Trebuchet MS', sans-serif";
 
 function expWrap(ctx, text, maxW){
   const lines = [];
   for(const para of String(text || '').split('\n')){
     let line = '';
-    for(const w of para.split(' ')){
+    for(let w of para.split(' ')){
+      // a single word wider than the column has to break somewhere
+      while(ctx.measureText(w).width > maxW && w.length > 1){
+        let n = w.length - 1;
+        while(n > 1 && ctx.measureText(w.slice(0, n)).width > maxW) n--;
+        if(line){ lines.push(line); line = ''; }
+        lines.push(w.slice(0, n)); w = w.slice(n);
+      }
       const t = line ? line + ' ' + w : w;
       if(line && ctx.measureText(t).width > maxW){ lines.push(line); line = w; }
       else line = t;
@@ -496,120 +504,168 @@ function expWrap(ctx, text, maxW){
   }
   return lines;
 }
-function expCard(ctx, x, y, card, draw){
-  const W = 56, H = 80;
-  if(draw){
-    ctx.strokeStyle = EXP.ink; ctx.lineWidth = 2;
-    ctx.strokeRect(x + 1, y + 1, W - 2, H - 2);
-    ctx.fillStyle = isRed(card) ? EXP.red : EXP.ink;
-    ctx.font = 'bold 20px Arial, Helvetica, sans-serif';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(card.rank, x + W/2, y + H/2 - 11);
-    ctx.font = '22px Arial, Helvetica, sans-serif';
-    ctx.fillText(SUITS[card.suit].glyph, x + W/2, y + H/2 + 14);
-    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-  }
-  return W;
+
+/* The illustrations an export needs, keyed so paintExport can look them up. */
+function exportArt(rec){
+  const list = [];
+  const add = (key, html, vb, w, h) => list.push({ key, html, vb, w, h });
+  rec.rounds.forEach((r, ri) => {
+    const b = r.biome.cards;
+    add('scene' + ri, ART.scene(b[0].rank, b[1].suit), '0 0 390 420', 1000, 1077);
+    ART.biomeTiles(b).forEach((t, i) => add(`tile${ri}-${i}`, t.art, '-50 -50 100 100', 200, 200));
+    r.creatures.forEach((c, ci) => {
+      if(c.name) add(`hero${ri}-${ci}`, ART.hero(c.cards[0], isRed(c.cards[0])), '0 0 390 330', 1000, 846);
+    });
+  });
+  return list;
 }
 
-/* `imgs` maps a sketch data URL to its decoded Image (preloaded by
-   renderExport, since the two-pass layout can't await mid-paint). */
+/* `imgs` maps a sketch data URL or an exportArt key to its decoded Image
+   (preloaded by renderExport, since layout can't await mid-paint). */
 function paintExport(ctx, rec, imgs, measureOnly){
-  const { W, PAD } = EXP, CW = W - 2*PAD;
-  const draw = !measureOnly;
-  if(draw){ ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, ctx.canvas.height); }
-  let y = PAD;
+  const { W, PAD } = EXP, K = ART.K;
+  let y = 0, draw = !measureOnly, ink = K.white;
 
-  const line = () => { if(draw){ ctx.fillStyle = EXP.ink; ctx.fillRect(PAD, y, CW, 2); } y += 2; };
-  const text = (str, font, gap, lead) => {
+  const band = (bg, color, body) => {
+    const y0 = y, was = draw, prev = ink;
+    ink = color;
+    if(was){
+      draw = false; body();
+      ctx.fillStyle = bg; ctx.fillRect(0, y0, W, y - y0 + 1);   // +1 hides hairline seams
+      y = y0; draw = true;
+    }
+    body();
+    ink = prev;
+  };
+  const text = (str, font, lead, gap, opt = {}) => {
     if(!str) return;
+    const x = opt.x || PAD;
     ctx.font = font;
-    const lines = expWrap(ctx, str, CW);
+    const lines = expWrap(ctx, str, W - PAD - x);
     if(draw){
-      ctx.fillStyle = EXP.ink;
+      ctx.fillStyle = opt.color || ink;
       ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
-      lines.forEach((ln, k) => ctx.fillText(ln, PAD, y + lead*0.78 + k*lead));
+      lines.forEach((ln, k) => ctx.fillText(ln, x, y + lead * .78 + k * lead));
     }
     y += lines.length * lead + (gap || 0);
   };
-  const cardRow = (cards) => {
-    if(draw) cards.forEach((c, i) => expCard(ctx, PAD + i*70, y, c, true));
-    y += 80 + 16;
+  // the biggest size, up to max, at which a name's longest word still fits
+  const name = (str, max, color) => {
+    ctx.font = `100px ${DISPLAY}`;
+    const widest = Math.max(1, ...String(str).split(' ').map(w => ctx.measureText(w).width));
+    const size = Math.floor(Math.min(max, (W - 2 * PAD) * 100 / widest));
+    text(str, `${size}px ${DISPLAY}`, size * .9, 12, { color });
   };
-  /* The sketch pad is portrait, so at full column width a drawing would run
-     ~1300px tall and a four-drawing journal would be mostly paper. Bound the
-     height and center it instead; aspect ratio is preserved either way. */
-  const SKETCH_MAX_H = 560;
-  const sketchBlock = (src) => {
+  const card = (c, x, top, w, tilt) => {
+    if(!draw) return;
+    const h = w * 1.42, color = isRed(c) ? K.red : K.navy;
+    ctx.save();
+    ctx.translate(x + w/2, top + h/2); ctx.rotate(tilt * Math.PI / 180); ctx.translate(-w/2, -h/2);
+    ctx.fillStyle = K.white; ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = color; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+    ctx.font = `${w * .54}px ${DISPLAY}`;
+    ctx.fillText(c.rank, w * .09, w * .54);
+    ctx.translate(w * .65, h * .74); ctx.scale(w * .0056, w * .0056);
+    ctx.fill(new Path2D(ART.SUIT[c.suit]));
+    ctx.restore();
+  };
+  const art = (key, x, top, w, h) => {
+    const img = imgs.get(key);
+    if(draw && img) ctx.drawImage(img, x, top, w, h);
+  };
+  const sketch = (src) => {
     const img = src ? imgs.get(src) : null;
     if(!img) return;
-    y += 8;
-    let sw = CW, sh = Math.round(CW * img.height / img.width);
-    if(sh > SKETCH_MAX_H){ sw = Math.round(SKETCH_MAX_H * img.width / img.height); sh = SKETCH_MAX_H; }
-    const sx = PAD + Math.round((CW - sw) / 2);
-    if(draw){
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(img, sx, y, sw, sh);
-      ctx.strokeStyle = EXP.ink; ctx.lineWidth = 2;
-      ctx.strokeRect(sx + 1, y + 1, sw - 2, sh - 2);
-    }
-    y += sh + 20;
+    // older journals hold portrait drawings, so bound the height and center
+    let w = W, h = Math.round(W * img.height / img.width);
+    if(h > 700){ w = Math.round(700 * img.width / img.height); h = 700; }
+    band(K.white, K.navy, () => { if(draw) ctx.drawImage(img, (W - w) / 2, y, w, h); y += h; });
   };
+  const body = `500 32px ${BODY}`, bold = `700 29px ${BODY}`;
 
-  text(rec.name, 'bold 40px Arial, Helvetica, sans-serif', 8, 46);
-  const speciesCount = rec.rounds.reduce((n, r) => n + r.creatures.filter(c => c.name).length, 0);
-  text(`Exquisite Biome · ${fmtDate(rec.createdAt)} · ${speciesCount} species`,
-       '20px Arial, Helvetica, sans-serif', 22, 26);
-  line();
-  y += 26;
-
-  rec.rounds.forEach((r) => {
-    line(); y += 26;
-    text('THE LAY OF THE LAND', 'bold 16px Arial, Helvetica, sans-serif', 12, 20);
-    cardRow(r.biome.cards);
-    biomePrompts(r.biome.cards).forEach(p => {
-      text(p.label.toUpperCase(), 'bold 15px Arial, Helvetica, sans-serif', 2, 18);
-      text(p.text, '20px Arial, Helvetica, sans-serif', 12, 28);
+  const species = rec.rounds.reduce((n, r) => n + r.creatures.filter(c => c.name).length, 0);
+  rec.rounds.forEach((r, ri) => {
+    const cards = r.biome.cards, th = ART.biomeTheme(cards[0].rank, cards[1].suit);
+    band(th.bg, th.ink, () => {
+      y += 64;
+      name(ri === 0 ? rec.name : (r.biome.name || rec.name), 230, th.title);
+      text(`Exquisite Biome · ${fmtDate(rec.createdAt)} · ${species} species`, `600 31px ${BODY}`, 42, 0);
+      // daytime skies are empty at the top, so the text can sit over them; night has stars
+      const tuck = th.night ? 0 : 190;
+      art('scene' + ri, 0, y - tuck, 1000, 1077);
+      y += 1077 - tuck;
     });
-    text(r.biome.body, '20px Arial, Helvetica, sans-serif', 24, 28);
-
-    r.creatures.forEach(cr => {
-      if(!cr.name) return;
-      line(); y += 26;
-      text(cr.name, 'bold 28px Arial, Helvetica, sans-serif', 14, 34);
-      cardRow(cr.cards);
-      ROLES.forEach((role, i) => {
-        text(role.title.toUpperCase(), 'bold 15px Arial, Helvetica, sans-serif', 4, 18);
-        creaturePrompts(role.key, cr.cards[i]).forEach(p =>
-          text(p.text, 'italic 20px Arial, Helvetica, sans-serif', 6, 28));
-        text(cr.entries[role.key], '20px Arial, Helvetica, sans-serif', 18, 28);
-      });
-      if(cr.scene.body || cr.scene.frame){
-        text('SCENE', 'bold 15px Arial, Helvetica, sans-serif', 4, 18);
-        if(cr.scene.frame) text(cr.scene.frame, 'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-        if(cr.scene.promptCard)
-          text(`Scene prompt: ${SCENE_RANK[cr.scene.promptCard.rank]}`,
-               'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-        text(cr.scene.body, '20px Arial, Helvetica, sans-serif', 18, 28);
+    band(K.navy, K.white, () => {
+      y += 48;
+      const tiles = ART.biomeTiles(cards), prompts = biomePrompts(cards);
+      for(let row = 0; row < 2; row++){
+        let h = 120;
+        for(let col = 0; col < 2; col++){
+          const i = row * 2 + col, x = PAD + col * 450;
+          // the time-of-day tile is navy, which would vanish on this band
+          if(draw){ ctx.fillStyle = i === 3 ? K.blue : tiles[i].bg; ctx.fillRect(x, y, 120, 120); }
+          art(`tile${ri}-${i}`, x + 10, y + 10, 100, 100);
+          ctx.font = `600 31px ${BODY}`;
+          const lines = expWrap(ctx, prompts[i].text, 290);
+          const top = y + Math.max(0, (120 - lines.length * 38) / 2);
+          if(draw){
+            ctx.fillStyle = ink; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+            lines.forEach((ln, k) => ctx.fillText(ln, x + 142, top + 29 + k * 38));
+          }
+          h = Math.max(h, lines.length * 38);
+        }
+        y += h + 24;
       }
-      sketchBlock(cr.sketch);
+      y += 16;
+      text(r.biome.body, body, 46, 0);
+      y += 48;
+    });
+
+    const named = r.creatures.filter(c => c.name).length;
+    r.creatures.forEach((cr, ci) => {
+      if(!cr.name) return;
+      band(K.blue, K.white, () => { art(`hero${ri}-${ci}`, 0, y, 1000, 846); y += 760; });
+      band(K.navy, K.white, () => {
+        y += 52;
+        name(cr.name, 210, K.yellow);
+        text(`Species ${ci + 1} of ${named} from ${r.biome.name || rec.name}`, `600 31px ${BODY}`, 42, 44);
+      });
+      ROLES.forEach((role, i) => band(ROLE_BAND[role.key].bg, ROLE_BAND[role.key].ink, () => {
+        y += 50;
+        const top = y, x = 250;
+        card(cr.cards[i], PAD, top, 142, [-4, 3, -3][i]);
+        text(role.title, bold, 38, 4, { x });
+        creaturePrompts(role.key, cr.cards[i]).forEach((p, k) => k === 0
+          ? splitPrompt(role.key, p.text).forEach((t, j) => j === 0
+              ? text(t, `58px ${DISPLAY}`, 56, 12, { x }) : text(t, bold, 38, 10, { x }))
+          : text(p.text, bold, 38, 10, { x }));
+        y += 6;
+        text(cr.entries[role.key], body, 46, 0, { x });
+        y = Math.max(y, top + 202) + 50;
+      }));
+      if(cr.scene.body || cr.scene.frame) sceneBand(cr.scene, 'Nature in Motion', K.sky, K.navy, K.navy);
+      sketch(cr.sketch);
     });
 
     if(r.finalScene.body || r.finalScene.frame){
-      line(); y += 26;
-      text('CREATURE COMFORTS', 'bold 16px Arial, Helvetica, sans-serif', 10, 20);
-      if(r.finalScene.frame) text(r.finalScene.frame, 'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-      if(r.finalScene.promptCard)
-        text(`Scene prompt: ${SCENE_RANK[r.finalScene.promptCard.rank]}`,
-             'italic 20px Arial, Helvetica, sans-serif', 6, 28);
-      text(r.finalScene.body, '20px Arial, Helvetica, sans-serif', 18, 28);
-      sketchBlock(r.finalScene.sketch);
+      sceneBand(r.finalScene, 'Creature Comforts', K.indigo, K.white, K.yellow);
+      sketch(r.finalScene.sketch);
     }
   });
-
+  function sceneBand(sc, title, bg, color, titleColor){
+    band(bg, color, () => {
+      y += 52;
+      text(title, `84px ${DISPLAY}`, 80, 10, { color:titleColor });
+      text(sc.frame, bold, 38, 8);
+      if(sc.promptCard) text(`Scene prompt: ${SCENE_RANK[sc.promptCard.rank]}`, bold, 38, 8);
+      y += 8;
+      text(sc.body, body, 46, 0);
+      y += 52;
+    });
+  }
   // Journals saved before drawings moved into the flow carry one loose sketch.
-  if(rec.sketch){ line(); y += 26; sketchBlock(rec.sketch); }
-  return y + PAD;
+  if(rec.sketch) sketch(rec.sketch);
+  return y;
 }
 
 /* Every sketch a record carries, in one list, so they can be decoded up front. */
@@ -624,73 +680,179 @@ function recordSketches(rec){
 }
 
 async function renderExport(rec){
-  const srcs = recordSketches(rec);
   const imgs = new Map();
-  await Promise.all(srcs.map(src => new Promise(res => {
+  const load = (key, src) => new Promise(res => {
     const img = new Image();
-    img.onload = () => { imgs.set(src, img); res(); };
+    img.onload = () => { imgs.set(key, img); res(); };
     img.onerror = () => res();
     img.src = src;
-  })));
+  });
+  // canvas text silently falls back unless the fonts are already loaded
+  const fonts = document.fonts
+    ? [`58px ${DISPLAY}`, `500 32px ${BODY}`, `700 29px ${BODY}`].map(f => document.fonts.load(f).catch(() => {}))
+    : [];
+  await Promise.all([
+    ...fonts,
+    ...recordSketches(rec).map(src => load(src, src)),
+    ...exportArt(rec).map(a => load(a.key, 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${a.w}" height="${a.h}" viewBox="${a.vb}">${a.html}</svg>`))),
+  ]);
   const measure = document.createElement('canvas');
   measure.width = measure.height = 1;
   const H = Math.ceil(paintExport(measure.getContext('2d'), rec, imgs, true));
+  const scale = Math.min(1, Math.sqrt(EXP.MAX_AREA / (EXP.W * H)));
   const canvas = document.createElement('canvas');
-  canvas.width = EXP.W; canvas.height = H;
-  paintExport(canvas.getContext('2d'), rec, imgs, false);
+  canvas.width = Math.floor(EXP.W * scale); canvas.height = Math.floor(H * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  paintExport(ctx, rec, imgs, false);
   return canvas;
 }
 
 /* ============================================================
    PRESENTATIONAL COMPONENTS
    ============================================================ */
-function Card({ card, variant = '', selected = false }){
-  const cls = ['card', variant];
-  if(!card) return <div className={cls.concat('back').join(' ')} />;
-  if(isRed(card)) cls.push('red');
-  if(selected) cls.push('sel');
+/* Color follows role everywhere: the writing screen for a card and that
+   card's band in the finished journal always match. */
+const ROLE_BAND = {
+  desc:    { bg:ART.K.yellow, ink:ART.K.navy,  title:ART.K.navy,   plant:ART.K.sand },
+  feature: { bg:ART.K.pink,   ink:ART.K.navy,  title:ART.K.navy,   plant:ART.K.leaf },
+  habits:  { bg:ART.K.green,  ink:ART.K.white, title:ART.K.yellow, plant:ART.K.leaf },
+};
+const theme = (bg, ink = ART.K.white, title = ART.K.yellow) => ({ '--bg':bg, '--ink':ink, '--title':title });
+const THEMES = {
+  title:       theme(ART.K.blue),
+  biomeDraw:   theme(ART.K.pink, ART.K.navy, ART.K.navy),
+  creatureRow: theme(ART.K.green),
+  creatureName:theme(ART.K.blue),
+  sceneFrame:  theme(ART.K.sky, ART.K.navy, ART.K.navy),
+  sceneEntry:  theme(ART.K.sky, ART.K.navy, ART.K.navy),
+  rotate:      theme(ART.K.plum),
+  finalIntro:  theme(ART.K.indigo),
+  sketch:      theme(ART.K.yellow, ART.K.navy, ART.K.navy),
+  archive:     theme(ART.K.blue),
+};
+function biomeStyle(cards){
+  const t = ART.biomeTheme(cards[0].rank, cards[1].suit);
+  return theme(t.bg, t.ink, t.title);
+}
+/* Which of the above a screen wears. App also uses it to color the page
+   behind the app and the browser's own bar. */
+function screenTheme(screen, round, creature, roleKey, rec){
+  if(screen === 'biomeReveal' || screen === 'biomeEntry' || screen === 'biomeName') return biomeStyle(round.biome.cards);
+  if(screen === 'creatureEntry'){ const b = ROLE_BAND[roleKey]; return theme(b.bg, b.ink, b.title); }
+  if(screen === 'creatureSketch' || screen === 'finalSketch') return THEMES.sketch;
+  if(screen === 'record' && rec) return biomeStyle(rec.rounds[0].biome.cards);
+  return THEMES[screen] || THEMES.archive;
+}
+
+function Art({ html, vb = '-50 -50 100 100', ...rest }){
+  return <svg aria-hidden="true" viewBox={vb} {...rest} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+/* Headings have a fixed slot, so type shrinks until the longest word fits on
+   one line, and a bit further for long names. Sizes are for a 390px screen and
+   scale with it. */
+const measureCtx = document.createElement('canvas').getContext('2d');
+function fit(text, max){
+  const s = String(text || '');
+  measureCtx.font = `100px ${DISPLAY}`;
+  const widest = Math.max(1, ...s.split(/\s+/).map(w => measureCtx.measureText(w).width));
+  let size = Math.min(max, 340 * 100 / widest);
+  if(s.length > 14) size = Math.min(size, max * .66);
+  return { fontSize: `min(${(size / 3.9).toFixed(2)}vw, ${Math.floor(size * 1.23)}px)` };
+}
+/* The first sentence of a habits prompt names the trait; it's set large and
+   the rest follows in body type. The wording is untouched either way. */
+function splitPrompt(roleKey, text){
+  const i = text.indexOf('. ');
+  return roleKey === 'habits' && i > 0 ? [text.slice(0, i + 1), text.slice(i + 2)] : [text];
+}
+
+function Card({ card, variant = '', tilt = 0 }){
+  const style = tilt ? { '--tilt': tilt + 'deg' } : undefined;
+  if(!card) return <div className={'card back ' + variant} style={style}><Art html={ART.cardBack} vb="-61 -86.6 122 173.2" /></div>;
   return (
-    <div className={cls.filter(Boolean).join(' ')}>
+    <div className={'card ' + variant + (isRed(card) ? ' red' : '')} style={style}
+      role="img" aria-label={`${card.rank} of ${card.suit}`}>
       <span className="rk">{card.rank}</span>
-      <span className="st">{SUITS[card.suit].glyph}</span>
+      <Art className="st" html={`<path d="${ART.SUIT[card.suit]}" fill="currentColor"/>`} />
     </div>
   );
 }
 
-function Prompt({ label, text }){
+const Icon = ({ d, size = 26, sw }) =>
+  <svg aria-hidden="true" width={size} height={size} viewBox="0 0 26 26">
+    <path d={d} fill={sw ? 'none' : 'currentColor'} stroke={sw ? 'currentColor' : 'none'} strokeWidth={sw} />
+  </svg>;
+const ICON = {
+  home:'M13 2L25 13H22V24H16V16H10V24H4V13H1Z',
+  back:'M12 3L2 13L12 23V17H24V9H12Z',
+  tick:'M3.500 13.500L10 20L22.500 6.500',
+  close:'M5 5L21 21M21 5L5 21',
+  pen:'M18 2L24 8L9 23L2 24L3 17Z',
+  eraser:'M15 3L24 12L14 22H7L2 17Z',
+  undo:'M10 2L2 10L10 18V13C17 12 20 15 20 23H24C25 13 20 7 10 7Z',
+};
+const Tick = ({ size = 15, color = ART.K.yellow }) => <span style={{ color }}><Icon d={ICON.tick} size={size} sw={5.5} /></span>;
+
+/* Home or Back on the left, where you are in the middle, rules on the right. */
+function TopBar({ onHome, onBack, mid, onHelp, right }){
   return (
-    <div className="prompt">
-      <div className="label">{label}</div>
-      <div>{text}</div>
+    <div className="topbar">
+      {onBack ? <button className="iconbtn" aria-label="Go back" onClick={onBack}><Icon d={ICON.back} /></button>
+        : onHome ? <button className="iconbtn" aria-label="Home" onClick={onHome}><Icon d={ICON.home} /></button>
+        : <span className="iconbtn" aria-hidden="true" />}
+      <div>{mid}</div>
+      {right || (onHelp ? <button className="iconbtn" aria-label="Rules" onClick={onHelp}>?</button>
+        : <span className="iconbtn" aria-hidden="true" />)}
     </div>
   );
 }
-
-/* Line-drawn house, same weight as the rest of the wireframe. Sized in the
-   markup so it scales with the chrome button rather than the font. */
-function HomeIcon(){
-  return (
-    <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor"
-      strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M3 10.5 12 3l9 7.5" />
-      <path d="M5.5 9.2V20h13V9.2" />
-      <path d="M9.8 20v-5.6h4.4V20" />
-    </svg>
-  );
+function Plants({ a, b }){
+  return <div className="art"><Art className="plants" vb="0 0 390 420" html={ART.plants(a, b)} /></div>;
 }
-
-function Chrome({ onHome, onHelp }){
-  // Both slots always render so space-between keeps Home left / Help right.
+function BiomeTiles({ cards, onNavy }){
+  const prompts = biomePrompts(cards);
   return (
-    <div className="chrome-bar">
-      {onHome
-        ? <button className="chrome" aria-label="Home" onClick={onHome}><HomeIcon /></button>
-        : <span className="chrome-spacer" aria-hidden="true" />}
-      {onHelp
-        ? <button className="chrome" aria-label="Rules" onClick={onHelp}>?</button>
-        : <span className="chrome-spacer" aria-hidden="true" />}
+    <div className="tiles">
+      {ART.biomeTiles(cards).map((t, i) =>
+        <div key={i} className="tile"><i style={{ background: onNavy && i === 3 ? ART.K.blue : t.bg }}><Art html={t.art} /></i><span>{prompts[i].text}</span></div>)}
     </div>
   );
+}
+/* One card's prompts. The first is the headline; anything after is body. */
+function Prompts({ roleKey, card }){
+  return creaturePrompts(roleKey, card).map((p, i) => {
+    const [head, rest] = splitPrompt(roleKey, p.text);
+    return (
+      <div key={i}>
+        <div className="label">{p.label}</div>
+        {i === 0 ? <><h2>{head}</h2>{rest && <div className="rest">{rest}</div>}</>
+          : <div className="rest" style={{marginTop:'2px'}}>{p.text}</div>}
+      </div>
+    );
+  });
+}
+
+/* The rulebook text is one plain string; this only decides how each line is
+   set. All-caps lines are headings, "A. …" lines are table rows. */
+function RulesText(){
+  return ABOUT_TEXT.split('\n').map((ln, i) => {
+    if(!ln.trim()) return null;
+    if(i === 0) return null;                                  // the overlay already has its title
+    if(ln === ln.toUpperCase() && /[A-Z]{3}/.test(ln)) return <h2 key={i}>{ln[0] + ln.slice(1).toLowerCase()}</h2>;
+    const row = ln.match(/^(10|[2-9AJQK])\. (.*)$/);
+    if(row) return <div key={i} className="rank"><b>{row[1]}</b><span>{row[2]}</span></div>;
+    const suit = ln.match(/^(Hearts|Diamonds|Clubs|Spades) - (.*)$/);
+    if(suit){
+      const k = suit[1].toLowerCase();
+      return <div key={i} className="rank"><b>
+        <svg role="img" aria-label={suit[1]} viewBox="-50 -50 100 100"><path d={ART.SUIT[k]} fill={SUITS[k].red ? ART.K.red : ART.K.navy} /></svg>
+      </b><span>{suit[2]}</span></div>;
+    }
+    if(/^(Rank|Suit|Red suit|Black suit) — /.test(ln)) return <h3 key={i}>{ln}</h3>;
+    return <p key={i}>{ln}</p>;
+  });
 }
 
 /* ============================================================
@@ -698,7 +860,7 @@ function Chrome({ onHome, onHelp }){
    ============================================================ */
 function App(){
   const [screen, setScreen] = useState('title');
-  const [overlay, setOverlay] = useState(null);   // 'help' | 'home' | 'burn' | 'goback' | 'restart'
+  const [overlay, setOverlay] = useState(null);   // 'help' | 'home' | 'burn' | 'goback' | 'newcard' | 'restart'
   const [archive, setArchive] = useState(loadArchive);
   const [session, setSession] = useState(null);
   const [saved, setSaved] = useState(loadSavedSession);
@@ -945,92 +1107,101 @@ function App(){
   /* ============================================================
      SCREENS
      ============================================================ */
+  const look = screenTheme(screen, round, creature, roleKey, archive.find(r => r.id === viewId));
+  useEffect(() => {
+    document.documentElement.style.setProperty('--bg', look['--bg']);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if(meta) meta.setAttribute('content', look['--bg']);
+  }, [look['--bg']]);
+  // each screen starts at its top, not wherever the last one was scrolled to
+  useEffect(() => { document.getElementById('root').scrollTop = 0; }, [screen, roleKey]);
+
+  const submitOnEnter = (ok, fn) => e => { if(e.key === 'Enter' && ok){ e.preventDefault(); fn(); } };
+
   function Title(){
     return (
-      <div className="screen with-chrome">
-        <div className="center">
-          <h1>Exquisite Biome</h1>
-          <p className="meta">A game of speculative biology<br/>By Caro Asercion</p>
-          <div className="btn-stack" style={{marginTop:'16px'}}>
+      <div className="screen" style={look}>
+        <div className="title-head"><h1>Exquisite<br/>Biome</h1></div>
+        <div className="title-stage"><Art vb="0 262 390 428" preserveAspectRatio="xMidYMax meet" html={ART.title} /></div>
+        <div className="title-panel">
+          <p>A game of speculative biology<br/>By Caro Asercion</p>
+          {saved && <button className="btn yellow block" style={{minHeight:'64px', fontSize:'36px'}} onClick={resume}>Resume expedition</button>}
+          <div className="btn-row">
             {saved
-              ? <>
-                  <button className="btn primary" onClick={resume}>Resume expedition</button>
-                  <button className="btn" onClick={() => setOverlay('restart')}>Start over</button>
-                </>
-              : <button className="btn primary" onClick={startNew}>Begin</button>}
-            <button className="btn" onClick={() => { setToast(null); setScreen('archive'); }}>Archive</button>
+              ? <button className="btn white main" style={{fontSize:'30px'}} onClick={() => setOverlay('restart')}>Start over</button>
+              : <button className="btn yellow main" onClick={startNew}>Begin</button>}
+            <button className="btn pink" onClick={() => { setToast(null); setScreen('archive'); }}>Archive</button>
+            <button className="btn white q" aria-label="Rules" onClick={help}>?</button>
           </div>
         </div>
-        <Chrome onHelp={help} />
       </div>
     );
   }
 
   function BiomeDraw(){
     return (
-      <div className="screen with-chrome">
-        <div className="center">
-          <h2>The Lay of the Land</h2>
-          <p>Draw two cards. These are your biome cards, which you will use to frame the
+      <div className="screen" style={look}>
+        <Plants a={ART.K.leaf} b={ART.K.rose} />
+        <TopBar onHome={onHome} onHelp={help} />
+        <div className="pad stack" style={{paddingTop:'10px'}}>
+          <h1 style={fit('Land', 78)}>The Lay of the Land</h1>
+          <p className="lede">Draw two cards. These are your biome cards, which you will use to frame the
             environment in which your creatures dwell.</p>
-          <div className="card-row" style={{margin:'8px 0'}}>
-            <Card variant="lg" /><Card variant="lg" />
-          </div>
-          <button className="btn primary" onClick={drawBiome}>Draw two cards</button>
         </div>
-        <Chrome onHome={onHome} onHelp={help} />
+        <div className="hand" style={{justifyContent:'center', margin:'clamp(20px, 5vh, 44px) 0 40px'}}>
+          <Card variant="lg" tilt={-6} /><Card variant="lg" tilt={5} />
+        </div>
+        <div className="actions"><button className="act" onClick={drawBiome}>Draw two cards</button></div>
       </div>
     );
   }
 
   function BiomeReveal(){
     const cards = round.biome.cards;
+    const [env, ...facts] = biomePrompts(cards).map(p => p.text);
     return (
-      <div className="screen with-chrome">
-        <div className="card-row" style={{marginBottom:'16px'}}>
-          {cards.map((c, i) =>
-            <div key={i} className="card-slot" style={{width:'auto'}}>
-              <Card card={c} variant="lg" />
-              <button className="btn small" onClick={() => redrawBiomeCard(i)}>Redraw</button>
+      <div className="screen" style={look}>
+        <TopBar onHome={onHome} mid="Your biome" onHelp={help} />
+        <div className="pad" style={{paddingTop:'10px'}}>
+          <h1 style={fit(env, 112)}>{env}</h1>
+          <div className="facts" style={{marginTop:'14px'}}>
+            <div className="lines">{facts.map((f, i) => <div key={i}>{f}</div>)}</div>
+            <div className="hand">
+              {cards.map((c, i) =>
+                <button key={i} className="draw-slot" aria-label={`Redraw the ${c.rank} of ${c.suit}`} onClick={() => redrawBiomeCard(i)}>
+                  <Card card={c} variant="sm" tilt={i ? 4 : -4} /><span>Redraw</span>
+                </button>)}
             </div>
-          )}
+          </div>
         </div>
-        <div className="box">
-          {biomePrompts(cards).map((p, i) => <Prompt key={i} {...p} />)}
+        <div className="scene"><Art vb="0 0 390 420" html={ART.scene(cards[0].rank, cards[1].suit)} /></div>
+        <div className="actions">
+          <button className="act" onClick={() => { setDraft(round.biome.body); setScreen('biomeEntry'); }}>Describe the biome</button>
         </div>
-        <p className="meta">Some of these prompts may overlap, contradict each other, or raise
-          further questions. What does the dry season look like in this wetland? What is a
-          &ldquo;high-altitude shoreline&rdquo;? If you don&rsquo;t have an answer, make something up.</p>
-        <div className="entry-actions">
-          <span />
-          <button className="btn primary" onClick={() => {
-            setDraft(round.biome.body); setScreen('biomeEntry');
-          }}>Describe the biome</button>
-        </div>
-        <Chrome onHome={onHome} onHelp={help} />
       </div>
     );
   }
 
   function BiomeEntry(){
     const cards = round.biome.cards;
+    const env = biomePrompts(cards)[0].text;
     return (
-      <div className="screen">
-        <div className="entry-head">
-          <div className="card-row" style={{justifyContent:'flex-start', marginBottom:'8px'}}>
-            {cards.map((c, i) => <Card key={i} card={c} variant="sm" />)}
-          </div>
-          {biomePrompts(cards).map((p, i) =>
-            <div key={i} className="meta">{p.text}</div>)}
+      <div className="screen" style={look}>
+        <TopBar mid="Your biome" onBack={() => {
+          if(draft !== round.biome.body) setOverlay('goback');
+          else setScreen('biomeReveal');
+        }} />
+        <div className="pad stack" style={{paddingTop:'10px'}}>
+          <h1 style={fit(env, 76)}>{env}</h1>
+          <BiomeTiles cards={cards} />
+          <p className="meta">Some of these prompts may overlap, contradict each other, or raise
+            further questions. What does the dry season look like in this wetland? What is a
+            &ldquo;high-altitude shoreline&rdquo;? If you don&rsquo;t have an answer, make something up.</p>
         </div>
-        <textarea className="field" placeholder="Describe this environment..." value={draft}
-          autoFocus onChange={e => setDraft(e.target.value)} />
-        <div className="entry-actions">
-          <button className="btn" onClick={() => {
-            if(draft !== round.biome.body) setOverlay('goback');
-            else setScreen('biomeReveal');
-          }}>Go back</button>
-          <button className="btn primary" onClick={() => {
+        <textarea className="field" aria-label="Describe this environment" placeholder="Describe this environment..."
+          value={draft} onChange={e => setDraft(e.target.value)} />
+        <div className="actions">
+          <button className="act" onClick={() => {
             const v = draft;
             edit((s, r) => { r.biome.body = v; });
             setDraft(round.biome.name || '');
@@ -1042,59 +1213,62 @@ function App(){
   }
 
   function BiomeName(){
-    const valid = draft.trim().length > 0;
+    const valid = draft.trim().length > 0, cards = round.biome.cards;
+    const go = () => {
+      const v = draft.trim();
+      edit((s, r) => { r.biome.name = v; });
+      setDraft('');
+      setScreen('creatureRow');
+    };
     return (
-      <div className="screen with-chrome">
-        <div className="center">
-          <h2>Give this biome a name.</h2>
+      <div className="screen" style={look}>
+        <TopBar onBack={() => { setDraft(round.biome.body); setScreen('biomeEntry'); }} onHelp={help} />
+        <div className="pad stack" style={{paddingTop:'10px', paddingBottom:'24px'}}>
+          <h1>Give this biome a name.</h1>
           <p className="meta">Used to file this expedition in the archive.</p>
-          <input className="name-field" maxLength={NAME_LIMIT} value={draft} placeholder="Name"
-            onChange={e => setDraft(e.target.value)} />
-          <div className="btn-stack" style={{marginTop:'8px'}}>
-            <button className="btn primary" disabled={!valid} onClick={() => {
-              const v = draft.trim();
-              edit((s, r) => { r.biome.name = v; });
-              setDraft('');
-              setScreen('creatureRow');
-            }}>Continue</button>
-            <button className="btn" onClick={() => { setDraft(round.biome.body); setScreen('biomeEntry'); }}>Go back</button>
-          </div>
+          <input className="name-field" aria-label="Name" maxLength={NAME_LIMIT} value={draft} placeholder="Name"
+            autoCapitalize="words" autoComplete="off" enterKeyHint="done"
+            onChange={e => setDraft(e.target.value)} onKeyDown={submitOnEnter(valid, go)} />
+          <button className="btn block" disabled={!valid} onClick={go}>Continue</button>
         </div>
-        <Chrome onHome={onHome} onHelp={help} />
+        <div className="scene"><Art vb="0 0 390 420" html={ART.scene(cards[0].rank, cards[1].suit)} /></div>
       </div>
     );
   }
 
   function CreatureRow(){
     const allDone = ROLES.every(r => creature.done[r.key]);
-    const n = round.creatureIndex + 1;
+    const started = ROLES.some(r => creature.done[r.key]);
+    const place = round.biome.name || biomePrompts(round.biome.cards)[0].text;
     return (
-      <div className="screen with-chrome">
-        <div className="step">Creature {n} of 3</div>
-        <div className="box tight">
-          <div className="label">Biome</div>
-          <div className="meta">{round.biome.name ? round.biome.name + ' — ' : ''}{biomeSummary(round.biome.cards)}</div>
+      <div className="screen" style={look}>
+        <div className="art"><Art className="plants" vb="0 0 390 420"
+          html={ART.place('translate(370 410) rotate(-18)', ART.frond(330,5,30,ART.K.moss,-.2)) + ART.place('translate(10 470) rotate(12)', ART.frond(300,5,30,ART.K.moss,.2))} /></div>
+        <TopBar onHome={onHome} mid={`Creature ${round.creatureIndex + 1} of 3`} onHelp={help} />
+        <div className="pad" style={{paddingTop:'10px'}}>
+          <h1 style={{...fit(place, 66), marginBottom:'14px'}}>{place}</h1>
+          <BiomeTiles cards={round.biome.cards} />
         </div>
-        <div className="card-row" style={{margin:'16px 0'}}>
+        <div className="row3" style={{marginTop:'48px'}}>
           {ROLES.map((role, i) =>
-            <div key={role.key} className="card-slot">
-              <button className="slot-tap" onClick={() => openRole(role.key)}>
-                <Card card={creature.cards[i]} selected={creature.done[role.key]} />
-                <span className="slot-label">{role.title}</span>
-                <span className="slot-state">{creature.done[role.key] ? '✓ written' : 'tap to write'}</span>
-              </button>
-            </div>
+            <button key={role.key} className="slot" onClick={() => openRole(role.key)}>
+              <Card card={creature.cards[i]} tilt={[-5, 2, 6][i]} />
+              <span className="slot-label">{role.title}</span>
+              {creature.done[role.key]
+                ? <span className="pill done"><Tick />Written</span>
+                : <span className="pill">Write</span>}
+            </button>
           )}
         </div>
-        <p className="meta">Each card has one or more prompts that correspond to its suit or rank.
-          Respond to them in whichever order you please.</p>
+        {!started &&
+          <p className="meta pad" style={{marginTop:'26px'}}>Each card has one or more prompts that correspond to its suit or rank.
+            Respond to them in whichever order you please.</p>}
         <div className="grow" />
-        <div className="stack">
-          <button className="btn primary" disabled={!allDone} onClick={() => {
+        <div className="actions">
+          <button className={'act' + (allDone ? '' : ' wait')} disabled={!allDone} onClick={() => {
             setDraft(creature.name || ''); setScreen('creatureName');
           }}>{allDone ? 'Name this species' : 'Answer all three cards to continue'}</button>
         </div>
-        <Chrome onHome={onHome} onHelp={help} />
       </div>
     );
   }
@@ -1104,27 +1278,24 @@ function App(){
     const role = ROLES[p];
     const card = creature.cards[p];
     return (
-      <div className="screen">
-        <div className="entry-head">
-          <div className="row" style={{marginBottom:'8px'}}>
-            <Card card={card} variant="sm" />
-            <div>
-              <div className="label" style={{marginBottom:0}}>{role.title}</div>
-              <div className="meta">Card {p + 1} of 3</div>
-            </div>
-          </div>
-          {creaturePrompts(roleKey, card).map((pr, i) => <Prompt key={i} {...pr} />)}
-          <button className="btn small" style={{marginTop:'8px'}}
-            onClick={() => redrawCreatureCard(p)}>Draw a different card</button>
+      <div className="screen" style={look}>
+        <div className="art"><Art className="entry-art" vb="0 0 390 300"
+          html={ART.place('translate(360 290) rotate(-10)', ART.frond(230,5,22,ROLE_BAND[roleKey].plant,-.2))
+            + ART.place('translate(264 168) scale(1.95) rotate(4)', ART.promptArt(roleKey, card.rank, isRed(card)))} /></div>
+        <TopBar mid={`Card ${p + 1} of 3`} onBack={() => {
+          if(draft !== creature.entries[roleKey]) setOverlay('goback');
+          else { setRoleKey(null); setScreen('creatureRow'); }
+        }} />
+        <div className="entry-card"><Card card={card} variant="lg" tilt={-5} /></div>
+        <div className="pad prompts">
+          <span className="sr">{role.title}</span>
+          <Prompts roleKey={roleKey} card={card} />
         </div>
-        <textarea className="field" placeholder="Respond to the prompts..." value={draft}
-          autoFocus onChange={e => setDraft(e.target.value)} />
-        <div className="entry-actions">
-          <button className="btn" onClick={() => {
-            if(draft !== creature.entries[roleKey]) setOverlay('goback');
-            else { setRoleKey(null); setScreen('creatureRow'); }
-          }}>Go back</button>
-          <button className="btn primary" onClick={saveRole}>Save</button>
+        <textarea className="field" aria-label="Respond to the prompts" placeholder="Respond to the prompts..."
+          value={draft} onChange={e => setDraft(e.target.value)} />
+        <div className="actions">
+          <button className="act minor" onClick={() => draft.trim() ? setOverlay('newcard') : redrawCreatureCard(p)}>New card</button>
+          <button className="act" onClick={saveRole}>Save</button>
         </div>
       </div>
     );
@@ -1132,44 +1303,48 @@ function App(){
 
   function CreatureName(){
     const valid = draft.trim().length > 0;
+    const go = () => {
+      const v = draft.trim();
+      edit((s, r) => { r.creatures[r.creatureIndex].name = v; });
+      setDraft('');
+      openScene('creature');
+    };
     return (
-      <div className="screen with-chrome">
-        <div className="center">
-          <h2>Give this species a name.</h2>
-          <div className="card-row">
-            {creature.cards.map((c, i) => <Card key={i} card={c} variant="sm" />)}
+      <div className="screen" style={look}>
+        <TopBar mid={`Creature ${round.creatureIndex + 1} of 3`} onHelp={help}
+          onBack={() => { setDraft(''); setScreen('creatureRow'); }} />
+        <div className="pad stack" style={{paddingTop:'10px', paddingBottom:'20px'}}>
+          <h1>Give this species a name.</h1>
+          <div className="hand" style={{margin:'6px 0 8px'}}>
+            {creature.cards.map((c, i) => <Card key={i} card={c} variant="md" tilt={[-4, 2, 5][i]} />)}
           </div>
-          <input className="name-field" maxLength={NAME_LIMIT} value={draft} placeholder="Name"
-            onChange={e => setDraft(e.target.value)} />
-          <div className="btn-stack" style={{marginTop:'8px'}}>
-            <button className="btn primary" disabled={!valid} onClick={() => {
-              const v = draft.trim();
-              edit((s, r) => { r.creatures[r.creatureIndex].name = v; });
-              setDraft('');
-              openScene('creature');
-            }}>Continue</button>
-            <button className="btn" onClick={() => { setDraft(''); setScreen('creatureRow'); }}>Go back</button>
-          </div>
+          <input className="name-field" aria-label="Name" maxLength={NAME_LIMIT} value={draft} placeholder="Name"
+            autoCapitalize="words" autoComplete="off" enterKeyHint="done"
+            onChange={e => setDraft(e.target.value)} onKeyDown={submitOnEnter(valid, go)} />
+          <button className="btn yellow block" disabled={!valid} onClick={go}>Continue</button>
         </div>
-        <Chrome onHome={onHome} onHelp={help} />
+        <div className="scene" style={{flexBasis:'min(78vw, 370px)'}}><Art vb="0 0 390 330" html={ART.hero(creature.cards[0], isRed(creature.cards[0]))} /></div>
       </div>
     );
   }
 
   function FinalIntro(){
-    const named = round.creatures.filter(c => c.name).map(c => c.name);
+    const named = round.creatures.filter(c => c.name);
+    const tint = [[ART.K.yellow, 'desc'], [ART.K.pink, 'feature'], [ART.K.green, 'habits']];
     return (
-      <div className="screen with-chrome">
-        <div className="center">
-          <h2>Creature Comforts</h2>
-          <p>Frame one final scene of these creatures coexisting alongside each other. This is your
+      <div className="screen" style={look}>
+        <TopBar onHome={onHome} onHelp={help} />
+        <div className="pad stack" style={{paddingTop:'10px', paddingBottom:'28px'}}>
+          <h1 style={fit('Creature', 92)}>Creature Comforts</h1>
+          <p className="lede">Frame one final scene of these creatures coexisting alongside each other. This is your
             chance to really play with the ways these creatures interact.</p>
-          <div className="box" style={{width:'100%', textAlign:'left'}}>
-            {named.map((n, i) => <div key={i}>{n}</div>)}
-          </div>
-          <button className="btn primary" onClick={() => openScene('final')}>Frame the scene</button>
         </div>
-        <Chrome onHome={onHome} onHelp={help} />
+        {named.map((c, i) =>
+          <div key={i} className="band" style={{'--b':tint[i % 3][0], '--i':i % 3 === 2 ? ART.K.white : ART.K.navy, alignItems:'center', flex:'1 0 auto'}}>
+            <Art style={{width:'78px', height:'78px', flex:'0 0 auto'}} html={ART.promptArt('desc', c.cards[0].rank, false, tint[i % 3][1])} />
+            <h2 className="txt">{c.name}</h2>
+          </div>)}
+        <div className="actions"><button className="act" onClick={() => openScene('final')}>Frame the scene</button></div>
       </div>
     );
   }
@@ -1178,50 +1353,51 @@ function App(){
     const isFinal = sceneTarget === 'final';
     const target = isFinal ? round.finalScene : creature.scene;
     return (
-      <div className="screen with-chrome">
-        <h2>{isFinal ? 'Creature Comforts' : 'Nature in Motion'}</h2>
-        {!isFinal &&
-          <p>Now you will play out a brief scene, highlighting this creature&rsquo;s features and
-            traits in more detail.</p>}
-        <p>Establish the frame for this scene. What is the lens through which you&rsquo;re watching
-          this creature&rsquo;s life?</p>
-        <div style={{marginTop:'12px'}}>
-          {FRAMES.map((f, i) =>
-            <button key={i} className={'option' + (target.frame === f ? ' on' : '')}
-              onClick={() => setFrame(f)}>{f}</button>
-          )}
+      <div className="screen" style={look}>
+        <TopBar mid={isFinal ? 'The final scene' : creature.name} onHelp={help}
+          onBack={() => setScreen(isFinal ? 'finalIntro' : 'creatureRow')} />
+        <div className="pad stack" style={{paddingTop:'10px', paddingBottom:'24px'}}>
+          <h1 style={fit('Comforts', 76)}>{isFinal ? 'Creature Comforts' : 'Nature in Motion'}</h1>
+          {!isFinal &&
+            <p>Now you will play out a brief scene, highlighting this creature&rsquo;s features and
+              traits in more detail.</p>}
+          <p>Establish the frame for this scene. What is the lens through which you&rsquo;re watching
+            this creature&rsquo;s life?</p>
+          <div className="options">
+            {FRAMES.map((f, i) => {
+              const on = target.frame === f;
+              return (
+                <button key={i} className={'option' + (on ? ' on' : '')} aria-pressed={on} onClick={() => setFrame(f)}>
+                  <span className="pic"><Art html={ART.FRAME_ART[i]} /></span>
+                  <span className="what">{f}</span>
+                  <span className="tick">{on && <Tick size={24} />}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <div className="box">
-          <div className="label">Scene prompt (optional)</div>
+        <div className="panel" style={{background:ART.K.pink, flex:'1 0 auto'}}>
+          <h3>Scene prompt (optional)</h3>
           {target.promptCard
             ? <>
-                <button className={'option' + (target.usePrompt ? ' on' : '')}
-                  onClick={toggleScenePrompt}>
-                  <span className="row" style={{gap:'10px'}}>
-                    <Card card={target.promptCard} variant="sm" />
-                    <span>{SCENE_RANK[target.promptCard.rank]}</span>
-                  </span>
+                <button className={'option' + (target.usePrompt ? ' on' : '')} aria-pressed={target.usePrompt} onClick={toggleScenePrompt}>
+                  <Card card={target.promptCard} variant="sm" />
+                  <span className="what" style={{fontSize:'21px'}}>{SCENE_RANK[target.promptCard.rank]}</span>
+                  <span className="tick">{target.usePrompt && <Tick size={24} />}</span>
                 </button>
-                <button className="btn small" style={{marginTop:'10px'}} onClick={drawScenePrompt}>
-                  Draw a different card
-                </button>
+                <button className="btn small" onClick={drawScenePrompt}>Draw a different card</button>
               </>
             : <>
-                <p className="meta">If you need a scene prompt, draw one additional card and use the
+                <p>If you need a scene prompt, draw one additional card and use the
                   rank as extra inspiration. (Don&rsquo;t worry about the suit.)</p>
-                <button className="btn small" style={{marginTop:'10px'}} onClick={drawScenePrompt}>
-                  Draw a scene prompt
-                </button>
+                <button className="btn small" onClick={drawScenePrompt}>Draw a scene prompt</button>
               </>}
         </div>
-        <div className="entry-actions">
-          <button className="btn" onClick={() =>
-            setScreen(isFinal ? 'finalIntro' : 'creatureRow')}>Go back</button>
-          <button className="btn primary" disabled={!target.frame} onClick={() => {
+        <div className="actions">
+          <button className={'act' + (target.frame ? '' : ' wait')} style={target.frame ? undefined : {background:ART.K.blue}} disabled={!target.frame} onClick={() => {
             setDraft(target.body); setScreen('sceneEntry');
-          }}>Write the scene</button>
+          }}>{target.frame ? 'Write the scene' : 'Choose a frame to continue'}</button>
         </div>
-        <Chrome onHome={onHome} onHelp={help} />
       </div>
     );
   }
@@ -1229,25 +1405,28 @@ function App(){
   function SceneEntry(){
     const isFinal = sceneTarget === 'final';
     const target = isFinal ? round.finalScene : creature.scene;
+    const title = isFinal ? 'All three species' : creature.name;
     return (
-      <div className="screen">
-        <div className="entry-head">
-          <div className="label">{isFinal ? 'All three species' : creature.name}</div>
-          <div className="meta">{target.frame}</div>
+      <div className="screen" style={look}>
+        <TopBar mid={isFinal ? 'Creature Comforts' : 'Nature in Motion'} onBack={() => {
+          if(draft !== target.body) setOverlay('goback');
+          else setScreen('sceneFrame');
+        }} />
+        <div className="pad stack" style={{paddingTop:'10px'}}>
+          <h1 style={fit(title, 76)}>{title}</h1>
+          <div className="facts" style={{justifyContent:'flex-start', alignItems:'center'}}>
+            <Art style={{width:'58px', height:'58px', flex:'0 0 auto'}} html={ART.FRAME_ART[Math.max(0, FRAMES.indexOf(target.frame))]} />
+            <p style={{fontWeight:600, lineHeight:1.25}}>{target.frame}</p>
+          </div>
           {target.promptCard && target.usePrompt &&
-            <div className="meta" style={{marginTop:'6px'}}>
-              Scene prompt: {SCENE_RANK[target.promptCard.rank]} ({cardText(target.promptCard)})
+            <div className="facts" style={{justifyContent:'flex-start', alignItems:'center', gap:'16px'}}>
+              <span style={{marginLeft:'4px'}}><Card card={target.promptCard} variant="sm" /></span>
+              <div><div className="label">Scene prompt</div><h3>{SCENE_RANK[target.promptCard.rank]}</h3></div>
             </div>}
         </div>
-        <textarea className="field" placeholder="Play out the scene..." value={draft}
-          autoFocus onChange={e => setDraft(e.target.value)} />
-        <div className="entry-actions">
-          <button className="btn" onClick={() => {
-            if(draft !== target.body) setOverlay('goback');
-            else setScreen('sceneFrame');
-          }}>Go back</button>
-          <button className="btn primary" onClick={saveScene}>Save</button>
-        </div>
+        <textarea className="field" aria-label="Play out the scene" placeholder="Play out the scene..."
+          value={draft} onChange={e => setDraft(e.target.value)} />
+        <div className="actions"><button className="act" onClick={saveScene}>Save</button></div>
       </div>
     );
   }
@@ -1256,68 +1435,64 @@ function App(){
     const before = creature.cards;
     const after = rotate(round.base, round.creatureIndex + 1);
     return (
-      <div className="screen with-chrome">
-        <h2>Natural Selection</h2>
-        <p>Move your left-most creature card to the far right, so that the cards are arranged in a
-          new order. These same cards can be used, in their new order, to come up with another
-          creature.</p>
-        <div className="box">
-          <div className="label">Before</div>
-          <div className="card-row" style={{justifyContent:'flex-start'}}>
-            {before.map((c, i) => <Card key={i} card={c} variant="sm" />)}
-          </div>
-          <div className="label" style={{marginTop:'12px'}}>After</div>
-          <div className="card-row" style={{justifyContent:'flex-start'}}>
-            {after.map((c, i) => <Card key={i} card={c} variant="sm" />)}
-          </div>
+      <div className="screen" style={look}>
+        <TopBar onHome={onHome} onHelp={help} />
+        <div className="pad stack" style={{paddingTop:'10px', paddingBottom:'26px'}}>
+          <h1 style={fit('Selection', 92)}>Natural Selection</h1>
+          <p>Move your left-most creature card to the far right, so that the cards are arranged in a
+            new order. These same cards can be used, in their new order, to come up with another
+            creature.</p>
         </div>
-        <p>As you create this new animal, consider how it coexists with the previous species. Are
+        <div className="pad" style={{background:ART.K.pink, color:ART.K.navy, paddingTop:'18px', paddingBottom:'24px'}}>
+          <h3 style={{marginBottom:'12px'}}>Before</h3>
+          <div className="order">{before.map((c, i) => <Card key={i} card={c} tilt={i === 0 ? -7 : 0} />)}</div>
+        </div>
+        <div className="pad" style={{background:ART.K.yellow, color:ART.K.navy, paddingTop:'18px', paddingBottom:'24px'}}>
+          <h3 style={{marginBottom:'12px'}}>After</h3>
+          <div className="order">{after.map((c, i) =>
+            <div key={i}><div style={{display:'flex', justifyContent:'center'}}><Card card={c} tilt={i === 2 ? 7 : 0} /></div>
+              <div className="slot-label">{ROLES[i].title}</div></div>)}</div>
+        </div>
+        <p className="pad" style={{paddingTop:'24px', paddingBottom:'28px'}}>As you create this new animal, consider how it coexists with the previous species. Are
           they predator and prey? Do they have a symbiotic relationship? Do they ignore each other,
           or compete for territory?</p>
-        <div className="entry-actions">
-          <span />
-          <button className="btn primary" onClick={advanceCreature}>Continue</button>
-        </div>
-        <Chrome onHome={onHome} onHelp={help} />
+        <div className="actions"><button className="act" onClick={advanceCreature}>Continue</button></div>
       </div>
     );
   }
 
   function Archive(){
     return (
-      <div className="screen with-chrome">
-        <h2>Archive</h2>
-        {archive.length === 0 ? (
-          <div className="center">
-            <p className="empty">No expeditions yet.</p>
-            <button className="btn small" onClick={requestRestore}>Restore archive</button>
-          </div>
-        ) : (
-          <>
-            {archive.map(r => {
-              const species = r.rounds.reduce((n, x) => n + x.creatures.filter(c => c.name).length, 0);
-              return (
-                <button key={r.id} className="archive-item"
-                  onClick={() => { setViewId(r.id); setScreen('record'); }}>
-                  <div><strong>{r.name}</strong></div>
-                  <div className="meta">{fmtDate(r.createdAt)} &middot; {species} {species === 1 ? 'species' : 'species'}</div>
-                </button>
-              );
-            })}
-            <div className="row center-row" style={{marginTop:'12px'}}>
-              <button className="btn small" onClick={exportArchive}>Save archive</button>
-              <button className="btn small" onClick={requestRestore}>Restore</button>
-            </div>
-          </>
-        )}
+      <div className="screen" style={look}>
+        {archive.length === 0 && <Plants a={ART.K.leaf} b={ART.K.rose} />}
+        <TopBar onHome={onHome} onHelp={help} />
+        <div className="pad" style={{paddingTop:'10px', paddingBottom:'20px'}}>
+          <h1 style={fit('Archive', 112)}>Archive</h1>
+          {archive.length === 0 && <p className="lede" style={{marginTop:'14px'}}>No expeditions yet.</p>}
+        </div>
+        {archive.map(r => {
+          const species = r.rounds.reduce((n, x) => n + x.creatures.filter(c => c.name).length, 0);
+          const b = r.rounds[0].biome.cards, t = ART.biomeTheme(b[0].rank, b[1].suit);
+          return (
+            <button key={r.id} className="band ar-item" style={{'--b':t.bg, '--i':t.ink}}
+              onClick={() => { setViewId(r.id); setScreen('record'); }}>
+              <span className="thumb"><Art vb="0 0 390 420" html={ART.scene(b[0].rank, b[1].suit)} /></span>
+              <span className="txt"><h3 style={{color:t.title}}>{r.name}</h3>
+                <span className="meta">{fmtDate(r.createdAt)} &middot; {species} species</span></span>
+            </button>
+          );
+        })}
         <input ref={restoreInputRef} type="file" accept=".json,application/json"
           style={{display:'none'}} onChange={onRestoreFile} />
         {toast &&
-          <div className="toast">
+          <div className="toast" role="status">
             <span>{toast}</span>
-            <button aria-label="Dismiss" onClick={() => setToast(null)}>&#10005;</button>
+            <button className="iconbtn" aria-label="Dismiss" onClick={() => setToast(null)}><Icon d={ICON.close} size={18} sw={4} /></button>
           </div>}
-        <Chrome onHome={onHome} onHelp={help} />
+        <div className="actions">
+          <button className="act minor" style={{flex:1, background:ART.K.pink, color:ART.K.navy}} onClick={requestRestore}>{archive.length ? 'Restore' : 'Restore archive'}</button>
+          {archive.length > 0 && <button className="act" style={{fontSize:'28px'}} onClick={exportArchive}>Save archive</button>}
+        </div>
       </div>
     );
   }
@@ -1325,73 +1500,69 @@ function App(){
   function Record(){
     const rec = archive.find(r => r.id === viewId);
     if(!rec) return Archive();
+    const scenePart = (sc, title, bg, ink, tc) =>
+      <div className="panel" style={{background:bg, color:ink, alignItems:'stretch', gap:'8px'}}>
+        <h2 style={{color:tc}}>{title}</h2>
+        <div className="label">{sc.frame}</div>
+        {sc.promptCard && <div className="label">Scene prompt: {SCENE_RANK[sc.promptCard.rank]}</div>}
+        <p className="body-text selectable">{sc.body}</p>
+      </div>;
     return (
-      <div className="screen">
-        <button className="close-x" aria-label="Close" onClick={() => setScreen('archive')}>&#10005;</button>
-        <h1>{rec.name}</h1>
-        <p className="meta">{fmtDate(rec.createdAt)}</p>
-
-        {rec.rounds.map((r, ri) =>
-          <div key={ri}>
-            <hr className="divider" />
-            <div className="label">The lay of the land</div>
-            <div className="card-row" style={{justifyContent:'flex-start', margin:'8px 0'}}>
-              {r.biome.cards.map((c, i) => <Card key={i} card={c} variant="sm" />)}
-            </div>
-            {biomePrompts(r.biome.cards).map((p, i) => <div key={i} className="meta">{p.text}</div>)}
-            <p className="body-text selectable" style={{marginTop:'8px'}}>{r.biome.body}</p>
-
-            {r.creatures.filter(c => c.name).map((cr, ci) =>
-              <div key={ci}>
-                <hr className="divider" />
-                <h2>{cr.name}</h2>
-                {ROLES.map((role, i) =>
-                  <div key={role.key} className="box">
-                    <div className="row" style={{marginBottom:'8px'}}>
-                      <Card card={cr.cards[i]} variant="sm" />
-                      <div className="label" style={{marginBottom:0}}>{role.title}</div>
-                    </div>
-                    {creaturePrompts(role.key, cr.cards[i]).map((p, k) =>
-                      <div key={k} className="meta">{p.text}</div>)}
-                    <p className="body-text selectable" style={{marginTop:'8px'}}>{cr.entries[role.key]}</p>
-                  </div>
-                )}
-                {cr.scene.body &&
-                  <div className="box">
-                    <div className="label">Scene</div>
-                    <div className="meta">{cr.scene.frame}</div>
-                    {cr.scene.promptCard &&
-                      <div className="meta">Scene prompt: {SCENE_RANK[cr.scene.promptCard.rank]}</div>}
-                    <p className="body-text selectable" style={{marginTop:'8px'}}>{cr.scene.body}</p>
-                  </div>}
-                {cr.sketch && <img className="sketch-img" src={cr.sketch} alt={'Drawing of ' + cr.name} />}
+      <div className="screen" style={look}>
+        <TopBar onBack={() => setScreen('archive')}
+          right={<button className="share" disabled={sharing} onClick={() => shareRecord(rec)}>Share</button>} />
+        {rec.rounds.map((r, ri) => {
+          const named = r.creatures.filter(c => c.name), b = r.biome.cards;
+          const place = r.biome.name || rec.name;
+          return (
+            <div key={ri} style={ri ? {...biomeStyle(b), background:'var(--bg)', color:'var(--ink)'} : undefined}>
+              <div className="pad" style={{paddingTop:'10px'}}>
+                <h1 style={fit(ri ? place : rec.name, 112)}>{ri ? place : rec.name}</h1>
+                <p className="lede" style={{marginTop:'10px', fontWeight:600}}>{fmtDate(rec.createdAt)}</p>
               </div>
-            )}
+              <div className="scene" style={{aspectRatio: ART.biomeTheme(b[0].rank, b[1].suit).night ? '390/420' : '390/360'}}><Art vb="0 0 390 420" html={ART.scene(b[0].rank, b[1].suit)} /></div>
+              <div className="panel" style={{background:ART.K.navy, color:ART.K.white, alignItems:'stretch', gap:'16px'}}>
+                <BiomeTiles cards={b} onNavy />
+                {r.biome.body && <p className="body-text selectable">{r.biome.body}</p>}
+              </div>
 
-            {r.finalScene.body &&
-              <>
-                <hr className="divider" />
-                <div className="label">Creature comforts</div>
-                <div className="meta">{r.finalScene.frame}</div>
-                {r.finalScene.promptCard &&
-                  <div className="meta">Scene prompt: {SCENE_RANK[r.finalScene.promptCard.rank]}</div>}
-                <p className="body-text selectable" style={{marginTop:'8px'}}>{r.finalScene.body}</p>
-                {r.finalScene.sketch &&
-                  <img className="sketch-img" src={r.finalScene.sketch} alt="Drawing of the coexistence scene" />}
-              </>}
-          </div>
-        )}
+              {named.map((cr, ci) =>
+                <div key={ci}>
+                  <div className="hero"><Art vb="0 0 390 330" html={ART.hero(cr.cards[0], isRed(cr.cards[0]))} /></div>
+                  <div className="nameband"><h2 style={fit(cr.name, 104)}>{cr.name}</h2><p>Species {ci + 1} of {named.length} from {place}</p></div>
+                  {ROLES.map((role, i) =>
+                    <div key={role.key} className="band" style={{'--b':ROLE_BAND[role.key].bg, '--i':ROLE_BAND[role.key].ink}}>
+                      <Card card={cr.cards[i]} variant="md" tilt={[-4, 3, -3][i]} />
+                      <div className="txt">
+                        <div className="label">{role.title}</div>
+                        {creaturePrompts(role.key, cr.cards[i]).map((p, k) => {
+                          const [head, rest] = splitPrompt(role.key, p.text);
+                          return k === 0
+                            ? <div key={k}><h3>{head}</h3>{rest && <div className="label" style={{marginTop:'5px'}}>{rest}</div>}</div>
+                            : <div key={k} className="label">{p.text}</div>;
+                        })}
+                        <p className="body-text selectable">{cr.entries[role.key]}</p>
+                      </div>
+                    </div>
+                  )}
+                  {cr.scene.body && scenePart(cr.scene, 'Nature in Motion', ART.K.sky, ART.K.navy, ART.K.navy)}
+                  {cr.sketch && <img className="sketch-img" src={cr.sketch} alt={'Drawing of ' + cr.name} />}
+                </div>
+              )}
+
+              {r.finalScene.body && scenePart(r.finalScene, 'Creature Comforts', ART.K.indigo, ART.K.white, ART.K.yellow)}
+              {r.finalScene.body && r.finalScene.sketch &&
+                <img className="sketch-img" src={r.finalScene.sketch} alt="Drawing of the coexistence scene" />}
+            </div>
+          );
+        })}
 
         {/* Journals saved before drawings moved into the flow carry one loose sketch. */}
-        {rec.sketch &&
-          <>
-            <hr className="divider" />
-            <img className="sketch-img" src={rec.sketch} alt="Sketch from this expedition" />
-          </>}
+        {rec.sketch && <img className="sketch-img" src={rec.sketch} alt="Sketch from this expedition" />}
 
-        <div className="entry-actions" style={{marginTop:'20px'}}>
-          <button className="btn" onClick={() => setOverlay('burn')}>Burn journal</button>
-          <button className="btn primary" disabled={sharing} onClick={() => shareRecord(rec)}>Share</button>
+        <div className="actions" style={{position:'static'}}>
+          <button className="act minor" style={{flex:1}} onClick={() => setOverlay('burn')}>Burn journal</button>
+          <button className="act" disabled={sharing} onClick={() => shareRecord(rec)}>Share</button>
         </div>
       </div>
     );
@@ -1401,19 +1572,21 @@ function App(){
   function Overlay(){
     if(overlay === 'help'){
       return (
-        <div className="overlay">
-          <button className="close-x" aria-label="Close" onClick={() => setOverlay(null)}>&#10005;</button>
-          <div className="help-body selectable">{ABOUT_TEXT}</div>
+        <div className="overlay help" role="dialog" aria-modal="true" aria-label="Rules">
+          <div className="help-top">Exquisite Biome
+            <button className="iconbtn" aria-label="Close" onClick={() => setOverlay(null)}><Icon d={ICON.close} size={22} sw={4} /></button>
+          </div>
+          <div className="help-body"><div className="help-in selectable"><RulesText /></div></div>
         </div>
       );
     }
     const box = (text, danger, onYes) => (
-      <div className="overlay confirm">
+      <div className="overlay confirm" role="dialog" aria-modal="true">
         <div className="confirm-box">
           <p>{text}</p>
-          <div className="btn-stack">
-            <button className="btn" onClick={onYes}>{danger}</button>
-            <button className="btn primary" onClick={() => setOverlay(null)}>Nevermind</button>
+          <div className="stack">
+            <button className="btn white block" onClick={onYes}>{danger}</button>
+            <button className="btn block" onClick={() => setOverlay(null)}>Nevermind</button>
           </div>
         </div>
       </div>
@@ -1427,6 +1600,9 @@ function App(){
     if(overlay === 'burn')
       return box('Are you sure? This journal will be gone for good.',
         'Yes, burn it', () => burnRecord(viewId));
+    if(overlay === 'newcard')
+      return box('Draw a different card? What you wrote here will be lost.',
+        'Draw a card', () => { setOverlay(null); redrawCreatureCard(ROLES.findIndex(r => r.key === roleKey)); });
     if(overlay === 'goback')
       return box('Leave without saving? This entry will be lost.',
         'Leave', () => {
@@ -1584,27 +1760,30 @@ function SketchScreen({ title, onDone, onHome, onHelp }){
   }
 
   const dirty = count > 0;
+  const toolBtn = (key, label, d) =>
+    <button className={'tool-btn' + (tool === key ? ' active' : '')} aria-pressed={tool === key} onClick={() => setTool(key)}>
+      <Icon d={d} size={18} />{label}</button>;
   return (
-    <div className="screen with-chrome">
-      <div className="sketch-wrap">
-        <h2>{title}</h2>
-        <div className="sketch-paper">
-          <canvas ref={canvasRef}
-            onPointerDown={down} onPointerMove={move} onPointerUp={up}
-            onPointerCancel={up} onPointerLeave={up} />
-        </div>
-        <div className="sketch-tools">
-          <button className={'tool-btn' + (tool==='pen' ? ' active' : '')} onClick={() => setTool('pen')}>Pen</button>
-          <button className={'tool-btn' + (tool==='eraser' ? ' active' : '')} onClick={() => setTool('eraser')}>Eraser</button>
-          <button className="tool-btn" disabled={!dirty} onClick={undo}>Undo</button>
-        </div>
+    <div className="screen" style={THEMES.sketch}>
+      <Plants a={ART.K.sand} />
+      <TopBar onHome={onHome} onHelp={onHelp} />
+      <div className="pad" style={{paddingTop:'10px', paddingBottom:'24px'}}><h1 style={fit(title, 84)}>{title}</h1></div>
+      <div className="sketch-paper">
+        <canvas ref={canvasRef}
+          onPointerDown={down} onPointerMove={move} onPointerUp={up}
+          onPointerCancel={up} onPointerLeave={up} />
       </div>
-      <div className="entry-actions">
-        <button className="btn" onClick={() => onDone(null)}>Skip</button>
-        <button className="btn primary" disabled={!dirty}
-          onClick={() => dirty && onDone(canvasRef.current.toDataURL('image/png'))}>Add</button>
+      <div className="sketch-tools">
+        {toolBtn('pen', 'Pen', ICON.pen)}
+        {toolBtn('eraser', 'Eraser', ICON.eraser)}
+        <button className="tool-btn" disabled={!dirty} onClick={undo}><Icon d={ICON.undo} size={18} />Undo</button>
       </div>
-      <Chrome onHome={onHome} onHelp={onHelp} />
+      <div className="grow" />
+      <div className="actions">
+        <button className="act minor" onClick={() => onDone(null)}>Skip</button>
+        <button className={'act' + (dirty ? '' : ' wait')} style={dirty ? undefined : {background:ART.K.navy, opacity:1}} disabled={!dirty}
+          onClick={() => dirty && onDone(canvasRef.current.toDataURL('image/png'))}>{dirty ? 'Add' : 'Draw to add it'}</button>
+      </div>
     </div>
   );
 }
