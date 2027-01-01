@@ -386,6 +386,7 @@ function drawCards(deck, n) {
   for (let i = 0; i < n; i++) {
     if (d.length === 0) d = shuffle(buildDeck());
     out.push(d.pop());
+    markFresh(cardId(out[i])); // so it gets dealt, not just shown
   }
   return [out, d];
 }
@@ -830,6 +831,366 @@ async function renderExport(rec) {
 }
 
 /* ============================================================
+   MOTION
+
+   Three wrappers hold all of it, so game logic never waits on an animation:
+   state changes at once and the motion is laid over the top.
+
+   Stage      slides one screen over another, and carries a named card (see
+              Card's `move`) from its old place to its new one
+   Leave      lets an overlay or toast animate out after React removes it
+   markFresh  tells whatever mounts next that it was just drawn or just saved
+
+   Simple things (presses, pops, looping art) are CSS in index.html.
+   Everything here stands down when the device asks for reduced motion.
+   ============================================================ */
+const calm = () => !!window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+const OUT = 'cubic-bezier(.2,.8,.2,1)';
+const SLIDE_MS = 300,
+  FLY_MS = 400;
+const cardId = c => c.rank + c.suit;
+const freshAt = new Map();
+const markFresh = id => freshAt.set(id, Date.now());
+// reading the mark uses it up, so a thing is only ever introduced once
+function takeFresh(id) {
+  const at = freshAt.get(id) || 0;
+  freshAt.delete(id);
+  return Date.now() - at < 500;
+}
+const DEPTH = ['title', 'archive', 'record', 'biomeDraw', 'biomeReveal', 'biomeEntry', 'biomeName', 'creatureRow', 'creatureEntry', 'creatureName', 'sceneFrame', 'sceneEntry', 'creatureSketch', 'rotate', 'finalIntro', 'finalSketch'];
+/* 1 when play moves on, -1 when it goes back. Mostly the order above; the
+   exceptions are the loop to the next creature and the final scene, which
+   reuses the scene screens after finalIntro. */
+function direction(from, to, sceneTarget) {
+  if (from === 'rotate' && to === 'creatureRow') return 1;
+  if (from === 'finalSketch' && to === 'archive') return 1;
+  if (sceneTarget === 'final') {
+    if (from === 'finalIntro' && to === 'sceneFrame') return 1;
+    if (from === 'sceneFrame' && to === 'finalIntro') return -1;
+  }
+  return DEPTH.indexOf(to) > DEPTH.indexOf(from) ? 1 : -1;
+}
+
+/* A still copy of an element about to be replaced, holding whatever pose its
+   animations had reached. */
+function freeze(node) {
+  const copy = node.cloneNode(true);
+  const from = [node, ...node.querySelectorAll('*')],
+    to = [copy, ...copy.querySelectorAll('*')];
+  const moving = new Set(node.getAnimations ? node.getAnimations({
+    subtree: true
+  }).map(a => a.effect && a.effect.target) : []);
+  from.forEach((el, i) => {
+    if (moving.has(el)) {
+      const cs = getComputedStyle(el);
+      ['transform', 'translate', 'rotate', 'scale', 'opacity'].forEach(p => {
+        to[i].style[p] = cs[p];
+      });
+    }
+    if (el.tagName === 'CANVAS' && el.width) {
+      to[i].width = el.width;
+      to[i].height = el.height;
+      to[i].getContext('2d').drawImage(el, 0, 0);
+    }
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' && el.type !== 'file') to[i].value = el.value;
+    if (el.scrollTop) to[i].dataset.top = el.scrollTop;
+  });
+  copy.classList.add('frozen');
+  copy.setAttribute('aria-hidden', 'true');
+  copy.inert = true;
+  return copy;
+}
+const restoreScroll = el => [el, ...el.querySelectorAll('[data-top]')].forEach(n => {
+  if (n.dataset.top) n.scrollTop = +n.dataset.top;
+});
+
+/* Where each named card sits. Centers, because cards are tilted and a tilted
+   box's corners move. */
+function cardSpots(node) {
+  const spots = new Map();
+  node.querySelectorAll('[data-move]').forEach(el => {
+    if (spots.has(el.dataset.move)) return;
+    const r = el.getBoundingClientRect();
+    spots.set(el.dataset.move, {
+      el,
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      w: el.offsetWidth,
+      tilt: parseFloat(el.style.getPropertyValue('--tilt')) || 0
+    });
+  });
+  return spots;
+}
+class Stage extends React.Component {
+  constructor(p) {
+    super(p);
+    this.ref = React.createRef();
+    this.cleanup = () => {};
+  }
+  getSnapshotBeforeUpdate(prev) {
+    if (prev.id === this.props.id) return null;
+    this.cleanup();
+    const root = document.getElementById('root'),
+      node = this.ref.current.firstElementChild;
+    if (calm() || !node || !node.animate) return {
+      root
+    };
+    const spots = cardSpots(node),
+      copy = freeze(node);
+    return {
+      root,
+      spots,
+      copy,
+      top: root.scrollTop,
+      box: this.ref.current.getBoundingClientRect()
+    };
+  }
+  componentDidUpdate(prev, _, snap) {
+    if (!snap) return;
+    snap.root.scrollTop = 0; // every screen starts at its top
+    if (!snap.copy) return;
+    const fwd = this.props.dir(prev.id, this.props.id) > 0;
+    const stage = this.ref.current,
+      screen = stage.firstElementChild;
+    const under = document.createElement('div');
+    under.className = 'leaving' + (fwd ? '' : ' over');
+    under.style.left = snap.box.left + 'px';
+    under.style.width = snap.box.width + 'px';
+    under.appendChild(snap.copy);
+    snap.root.before(under);
+    under.scrollTop = snap.top;
+    restoreScroll(snap.copy);
+    const flights = this.fly(snap.spots, cardSpots(screen), snap.copy);
+    const t = {
+      duration: SLIDE_MS,
+      easing: OUT
+    };
+    const slides = [screen.animate([{
+      transform: `translateX(${fwd ? 100 : -25}%)`
+    }, {
+      transform: 'translateX(0)'
+    }], t), snap.copy.animate([{
+      transform: 'translateX(0)'
+    }, {
+      transform: `translateX(${fwd ? -25 : 100}%)`
+    }], {
+      ...t,
+      fill: 'forwards'
+    })];
+    // a double tap shouldn't also press whatever just slid into place
+    stage.style.pointerEvents = 'none';
+    const unlock = setTimeout(() => {
+      stage.style.pointerEvents = '';
+    }, 180);
+    const gone = setTimeout(() => under.remove(), SLIDE_MS);
+    this.cleanup = () => {
+      clearTimeout(unlock);
+      clearTimeout(gone);
+      stage.style.pointerEvents = '';
+      slides.forEach(a => a.cancel());
+      under.remove();
+      flights();
+      this.cleanup = () => {};
+    };
+  }
+  /* Cards present on both screens fly in a layer of their own, so the slide
+     underneath doesn't drag them about. */
+  fly(from, to, copy) {
+    const layer = document.createElement('div');
+    layer.className = 'flying';
+    layer.setAttribute('aria-hidden', 'true');
+    const real = [];
+    to.forEach((b, key) => {
+      const a = from.get(key);
+      const seen = s => s.y > -s.w && s.y < innerHeight + s.w;
+      if (!a || !(seen(a) || seen(b))) return;
+      const h = b.el.offsetHeight,
+        wrap = document.createElement('div'),
+        card = b.el.cloneNode(true);
+      card.style.setProperty('--cw', b.w + 'px');
+      card.removeAttribute('data-move');
+      wrap.style.cssText = `left:${b.x - b.w / 2}px;top:${b.y - h / 2}px;width:${b.w}px;height:${h}px`;
+      wrap.appendChild(card);
+      layer.appendChild(wrap);
+      wrap.animate([{
+        transform: `translate(${a.x - b.x}px, ${a.y - b.y}px) scale(${a.w / b.w}) rotate(${a.tilt - b.tilt}deg)`
+      }, {
+        transform: 'translate(0, 0) scale(1) rotate(0deg)'
+      }], {
+        duration: FLY_MS,
+        easing: OUT
+      });
+      b.el.style.visibility = 'hidden';
+      real.push(b.el);
+      const old = copy.querySelector(`[data-move="${key}"]`);
+      if (old) old.style.visibility = 'hidden';
+    });
+    if (!real.length) return () => {};
+    document.body.appendChild(layer);
+    // a card being dealt is still turning over when it lands, so wait for that
+    const land = () => {
+      clearTimeout(timer);
+      real.forEach(el => {
+        el.style.visibility = '';
+      });
+      layer.remove();
+    };
+    const timer = setTimeout(land, layer.querySelector('.deal') ? 780 : FLY_MS);
+    return land;
+  }
+  componentWillUnmount() {
+    this.cleanup();
+  }
+  render() {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "stage",
+      ref: this.ref
+    }, /*#__PURE__*/React.createElement(React.Fragment, {
+      key: this.props.id
+    }, this.props.children));
+  }
+}
+
+/* Keeps a copy on screen just long enough to animate away. */
+class Leave extends React.Component {
+  constructor(p) {
+    super(p);
+    this.ref = React.createRef();
+  }
+  getSnapshotBeforeUpdate(prev) {
+    const node = this.ref.current.firstElementChild;
+    return prev.id && prev.id !== this.props.id && node && !calm() ? freeze(node) : null;
+  }
+  componentDidUpdate(prev, _, copy) {
+    if (!copy) return;
+    copy.classList.add('closing');
+    document.body.appendChild(copy);
+    restoreScroll(copy);
+    setTimeout(() => copy.remove(), 200);
+  }
+  render() {
+    return /*#__PURE__*/React.createElement("div", {
+      ref: this.ref,
+      style: {
+        display: 'contents'
+      }
+    }, this.props.children);
+  }
+}
+
+/* Taps on flat, full-width controls can't shrink them without opening a gap,
+   so a disc spreads from the finger instead. */
+document.addEventListener('pointerdown', e => {
+  const el = e.target.closest && e.target.closest('.act, .tool-btn, .option, button.band');
+  if (!el || el.disabled || calm() || !el.animate) return;
+  const r = el.getBoundingClientRect(),
+    x = e.clientX - r.left,
+    y = e.clientY - r.top;
+  const size = 2 * Math.hypot(Math.max(x, r.width - x), Math.max(y, r.height - y));
+  const disc = document.createElement('span');
+  disc.className = 'tap';
+  disc.style.cssText = `left:${x - size / 2}px;top:${y - size / 2}px;width:${size}px;height:${size}px`;
+  el.appendChild(disc);
+  disc.animate([{
+    transform: 'scale(.1)',
+    opacity: .28
+  }, {
+    opacity: .28,
+    offset: .6
+  }, {
+    transform: 'scale(1)',
+    opacity: 0
+  }], {
+    duration: 420,
+    easing: OUT
+  }).onfinish = () => disc.remove();
+}, {
+  passive: true
+});
+document.addEventListener('touchstart', () => {}, {
+  passive: true
+}); // iOS only applies :active if something listens
+
+let launched = false; // the title art grows in once, when the app opens
+
+function Status({
+  id,
+  done
+}) {
+  const [stamp] = useState(() => done && takeFresh(id));
+  return done ? /*#__PURE__*/React.createElement("span", {
+    className: 'pill done' + (stamp ? ' stamp' : '')
+  }, /*#__PURE__*/React.createElement(Tick, null), "Written") : /*#__PURE__*/React.createElement("span", {
+    className: "pill"
+  }, "Write");
+}
+
+/* Natural Selection, acted out: the row starts in its old order, then the
+   left-most card lifts over to the far right and the others close up. */
+function NewOrder({
+  cards
+}) {
+  const row = useRef(null);
+  useEffect(() => {
+    if (calm() || !window.IntersectionObserver) return;
+    const cells = [...row.current.children],
+      x = cells.map(c => c.offsetLeft);
+    const t = {
+      duration: 700,
+      delay: 350,
+      easing: 'cubic-bezier(.45,.05,.2,1)',
+      fill: 'backwards'
+    };
+    const moves = cells.map((cell, i) => {
+      const el = cell.firstElementChild,
+        dx = x[(i + 1) % 3] - x[i];
+      if (i < 2) return el.animate([{
+        transform: `translateX(${dx}px)`
+      }, {
+        transform: 'none'
+      }], t);
+      el.style.zIndex = 1;
+      return el.animate([{
+        transform: `translate(${dx}px, 0)`
+      }, {
+        transform: `translate(${dx / 2}px, -34px) scale(1.08)`
+      }, {
+        transform: 'translate(0, 0)'
+      }], t);
+    });
+    moves.forEach(m => m.pause());
+    const io = new IntersectionObserver(([e]) => {
+      if (e.isIntersecting) {
+        io.disconnect();
+        moves.forEach(m => m.play());
+      }
+    }, {
+      threshold: .5,
+      rootMargin: '0px 0px -76px'
+    }); // the action bar covers the bottom 76px
+    io.observe(row.current);
+    return () => {
+      io.disconnect();
+      moves.forEach(m => m.cancel());
+    };
+  }, []);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "order",
+    ref: row
+  }, cards.map((c, i) => /*#__PURE__*/React.createElement("div", {
+    key: i
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "seat"
+  }, /*#__PURE__*/React.createElement(Card, {
+    card: c,
+    tilt: i === 2 ? 7 : 0,
+    move: 'c' + i
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "slot-label"
+  }, ROLES[i].title))));
+}
+
+/* ============================================================
    PRESENTATIONAL COMPONENTS
    ============================================================ */
 /* Color follows role everywhere: the writing screen for a card and that
@@ -887,14 +1248,27 @@ function screenTheme(screen, round, creature, roleKey, rec) {
   if (screen === 'record' && rec) return biomeStyle(rec.rounds[0].biome.cards);
   return THEMES[screen] || THEMES.archive;
 }
+
+/* `live` art moves, but only while it's on screen. */
 function Art({
   html,
   vb = '-50 -50 100 100',
+  live,
+  className,
   ...rest
 }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!live || calm() || !window.IntersectionObserver) return;
+    const io = new IntersectionObserver(([e]) => ref.current && ref.current.classList.toggle('live', e.isIntersecting));
+    io.observe(ref.current);
+    return () => io.disconnect();
+  }, []);
   return /*#__PURE__*/React.createElement("svg", _extends({
+    ref: ref,
     "aria-hidden": "true",
-    viewBox: vb
+    viewBox: vb,
+    className: className
   }, rest, {
     dangerouslySetInnerHTML: {
       __html: html
@@ -921,24 +1295,38 @@ function splitPrompt(roleKey, text) {
   const i = text.indexOf('. ');
   return roleKey === 'habits' && i > 0 ? [text.slice(0, i + 1), text.slice(i + 2)] : [text];
 }
-function Card({
+
+/* `move` names a card so it can travel between screens (see Stage). Keyed by
+   its face, so a redraw is a new card and gets dealt as one. */
+function Card(props) {
+  return /*#__PURE__*/React.createElement(CardFace, _extends({
+    key: props.card ? cardId(props.card) : 'back'
+  }, props));
+}
+function CardFace({
   card,
   variant = '',
-  tilt = 0
+  tilt = 0,
+  move,
+  delay = 0
 }) {
-  const style = tilt ? {
-    '--tilt': tilt + 'deg'
-  } : undefined;
+  const [deal] = useState(() => !!card && takeFresh(cardId(card)));
+  const style = {
+    '--tilt': tilt + 'deg',
+    '--d': delay + 'ms'
+  };
   if (!card) return /*#__PURE__*/React.createElement("div", {
     className: 'card back ' + variant,
-    style: style
+    style: style,
+    "data-move": move
   }, /*#__PURE__*/React.createElement(Art, {
     html: ART.cardBack,
     vb: "-61 -86.6 122 173.2"
   }));
   return /*#__PURE__*/React.createElement("div", {
-    className: 'card ' + variant + (isRed(card) ? ' red' : ''),
+    className: 'card ' + variant + (isRed(card) ? ' red' : '') + (deal ? ' deal' : ''),
     style: style,
+    "data-move": move,
     role: "img",
     "aria-label": `${card.rank} of ${card.suit}`
   }, /*#__PURE__*/React.createElement("span", {
@@ -946,7 +1334,12 @@ function Card({
   }, card.rank), /*#__PURE__*/React.createElement(Art, {
     className: "st",
     html: `<path d="${ART.SUIT[card.suit]}" fill="currentColor"/>`
-  }));
+  }), deal && /*#__PURE__*/React.createElement("span", {
+    className: "flip-back"
+  }, /*#__PURE__*/React.createElement(Art, {
+    html: ART.cardBack,
+    vb: "-61 -86.6 122 173.2"
+  })));
 }
 const Icon = ({
   d,
@@ -1021,11 +1414,13 @@ function TopBar({
 }
 function Plants({
   a,
-  b
+  b,
+  still
 }) {
   return /*#__PURE__*/React.createElement("div", {
     className: "art"
   }, /*#__PURE__*/React.createElement(Art, {
+    live: !still,
     className: "plants",
     vb: "0 0 390 420",
     html: ART.plants(a, b)
@@ -1212,6 +1607,7 @@ function App() {
     setScreen('creatureEntry');
   }
   function saveRole() {
+    markFresh('role:' + roleKey);
     edit((s, r) => {
       const cr = r.creatures[r.creatureIndex];
       cr.entries[roleKey] = draft;
@@ -1407,10 +1803,9 @@ function App() {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', look['--bg']);
   }, [look['--bg']]);
-  // each screen starts at its top, not wherever the last one was scrolled to
   useEffect(() => {
-    document.getElementById('root').scrollTop = 0;
-  }, [screen, roleKey]);
+    if (screen !== 'title') launched = true;
+  }, [screen]);
   const submitOnEnter = (ok, fn) => e => {
     if (e.key === 'Enter' && ok) {
       e.preventDefault();
@@ -1426,6 +1821,8 @@ function App() {
     }, /*#__PURE__*/React.createElement("h1", null, "Exquisite", /*#__PURE__*/React.createElement("br", null), "Biome")), /*#__PURE__*/React.createElement("div", {
       className: "title-stage"
     }, /*#__PURE__*/React.createElement(Art, {
+      live: true,
+      className: launched ? undefined : "intro",
       vb: "0 262 390 428",
       preserveAspectRatio: "xMidYMax meet",
       html: ART.title
@@ -1488,10 +1885,12 @@ function App() {
       }
     }, /*#__PURE__*/React.createElement(Card, {
       variant: "lg",
-      tilt: -6
+      tilt: -6,
+      move: "b0"
     }), /*#__PURE__*/React.createElement(Card, {
       variant: "lg",
-      tilt: 5
+      tilt: 5,
+      move: "b1"
     })), /*#__PURE__*/React.createElement("div", {
       className: "actions"
     }, /*#__PURE__*/React.createElement("button", {
@@ -1515,6 +1914,8 @@ function App() {
         paddingTop: '10px'
       }
     }, /*#__PURE__*/React.createElement("h1", {
+      key: env,
+      className: "swap-in",
       style: fit(env, 112)
     }, env), /*#__PURE__*/React.createElement("div", {
       className: "facts",
@@ -1523,8 +1924,9 @@ function App() {
       }
     }, /*#__PURE__*/React.createElement("div", {
       className: "lines"
-    }, facts.map((f, i) => /*#__PURE__*/React.createElement("div", {
-      key: i
+    }, facts.map(f => /*#__PURE__*/React.createElement("div", {
+      key: f,
+      className: "swap-in"
     }, f))), /*#__PURE__*/React.createElement("div", {
       className: "hand"
     }, cards.map((c, i) => /*#__PURE__*/React.createElement("button", {
@@ -1535,10 +1937,15 @@ function App() {
     }, /*#__PURE__*/React.createElement(Card, {
       card: c,
       variant: "sm",
-      tilt: i ? 4 : -4
+      tilt: i ? 4 : -4,
+      move: 'b' + i,
+      delay: i * 70
     }), /*#__PURE__*/React.createElement("span", null, "Redraw")))))), /*#__PURE__*/React.createElement("div", {
       className: "scene"
     }, /*#__PURE__*/React.createElement(Art, {
+      live: true,
+      key: cards.map(cardId).join(),
+      className: "rise",
       vb: "0 0 390 420",
       html: ART.scene(cards[0].rank, cards[1].suit)
     })), /*#__PURE__*/React.createElement("div", {
@@ -1601,6 +2008,8 @@ function App() {
       edit((s, r) => {
         r.biome.name = v;
       });
+      // the creature cards were drawn with the biome; this is where they're dealt
+      creature.cards.forEach(c => markFresh(cardId(c)));
       setDraft('');
       setScreen('creatureRow');
     };
@@ -1639,6 +2048,7 @@ function App() {
     }, "Continue")), /*#__PURE__*/React.createElement("div", {
       className: "scene"
     }, /*#__PURE__*/React.createElement(Art, {
+      live: true,
       vb: "0 0 390 420",
       html: ART.scene(cards[0].rank, cards[1].suit)
     })));
@@ -1683,14 +2093,16 @@ function App() {
       onClick: () => openRole(role.key)
     }, /*#__PURE__*/React.createElement(Card, {
       card: creature.cards[i],
-      tilt: [-5, 2, 6][i]
+      tilt: [-5, 2, 6][i],
+      move: 'c' + i,
+      delay: 160 + i * 110
     }), /*#__PURE__*/React.createElement("span", {
       className: "slot-label"
-    }, role.title), creature.done[role.key] ? /*#__PURE__*/React.createElement("span", {
-      className: "pill done"
-    }, /*#__PURE__*/React.createElement(Tick, null), "Written") : /*#__PURE__*/React.createElement("span", {
-      className: "pill"
-    }, "Write")))), !started && /*#__PURE__*/React.createElement("p", {
+    }, role.title), /*#__PURE__*/React.createElement(Status, {
+      key: role.key + creature.done[role.key],
+      id: 'role:' + role.key,
+      done: creature.done[role.key]
+    })))), !started && /*#__PURE__*/React.createElement("p", {
       className: "meta pad",
       style: {
         marginTop: '26px'
@@ -1718,9 +2130,10 @@ function App() {
     }, /*#__PURE__*/React.createElement("div", {
       className: "art"
     }, /*#__PURE__*/React.createElement(Art, {
+      key: cardId(card),
       className: "entry-art",
       vb: "0 0 390 300",
-      html: ART.place('translate(360 290) rotate(-10)', ART.frond(230, 5, 22, ROLE_BAND[roleKey].plant, -.2)) + ART.place('translate(264 168) scale(1.95) rotate(4)', ART.promptArt(roleKey, card.rank, isRed(card)))
+      html: ART.place('translate(360 290) rotate(-10)', ART.frond(230, 5, 22, ROLE_BAND[roleKey].plant, -.2)) + ART.part('pop', ART.place('translate(264 168) scale(1.95) rotate(4)', ART.promptArt(roleKey, card.rank, isRed(card))))
     })), /*#__PURE__*/React.createElement(TopBar, {
       mid: `Card ${p + 1} of 3`,
       onBack: () => {
@@ -1734,9 +2147,11 @@ function App() {
     }, /*#__PURE__*/React.createElement(Card, {
       card: card,
       variant: "lg",
-      tilt: -5
+      tilt: -5,
+      move: 'c' + p
     })), /*#__PURE__*/React.createElement("div", {
-      className: "pad prompts"
+      key: cardId(card),
+      className: "pad prompts swap-in"
     }, /*#__PURE__*/React.createElement("span", {
       className: "sr"
     }, role.title), /*#__PURE__*/React.createElement(Prompts, {
@@ -1793,7 +2208,8 @@ function App() {
       key: i,
       card: c,
       variant: "md",
-      tilt: [-4, 2, 5][i]
+      tilt: [-4, 2, 5][i],
+      move: 'c' + i
     }))), /*#__PURE__*/React.createElement("input", {
       className: "name-field",
       "aria-label": "Name",
@@ -1815,6 +2231,7 @@ function App() {
         flexBasis: 'min(78vw, 370px)'
       }
     }, /*#__PURE__*/React.createElement(Art, {
+      live: true,
       vb: "0 0 390 330",
       html: ART.hero(creature.cards[0], isRed(creature.cards[0]))
     })));
@@ -1913,7 +2330,8 @@ function App() {
       onClick: toggleScenePrompt
     }, /*#__PURE__*/React.createElement(Card, {
       card: target.promptCard,
-      variant: "sm"
+      variant: "sm",
+      move: "s"
     }), /*#__PURE__*/React.createElement("span", {
       className: "what",
       style: {
@@ -1993,7 +2411,8 @@ function App() {
       }
     }, /*#__PURE__*/React.createElement(Card, {
       card: target.promptCard,
-      variant: "sm"
+      variant: "sm",
+      move: "s"
     })), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
       className: "label"
     }, "Scene prompt"), /*#__PURE__*/React.createElement("h3", null, SCENE_RANK[target.promptCard.rank])))), /*#__PURE__*/React.createElement("textarea", {
@@ -2056,21 +2475,9 @@ function App() {
       style: {
         marginBottom: '12px'
       }
-    }, "After"), /*#__PURE__*/React.createElement("div", {
-      className: "order"
-    }, after.map((c, i) => /*#__PURE__*/React.createElement("div", {
-      key: i
-    }, /*#__PURE__*/React.createElement("div", {
-      style: {
-        display: 'flex',
-        justifyContent: 'center'
-      }
-    }, /*#__PURE__*/React.createElement(Card, {
-      card: c,
-      tilt: i === 2 ? 7 : 0
-    })), /*#__PURE__*/React.createElement("div", {
-      className: "slot-label"
-    }, ROLES[i].title))))), /*#__PURE__*/React.createElement("p", {
+    }, "After"), /*#__PURE__*/React.createElement(NewOrder, {
+      cards: after
+    })), /*#__PURE__*/React.createElement("p", {
       className: "pad",
       style: {
         paddingTop: '24px',
@@ -2143,7 +2550,10 @@ function App() {
         display: 'none'
       },
       onChange: onRestoreFile
-    }), toast && /*#__PURE__*/React.createElement("div", {
+    }), /*#__PURE__*/React.createElement(Leave, {
+      id: toast
+    }, toast && /*#__PURE__*/React.createElement("div", {
+      key: toast,
       className: "toast",
       role: "status"
     }, /*#__PURE__*/React.createElement("span", null, toast), /*#__PURE__*/React.createElement("button", {
@@ -2154,7 +2564,7 @@ function App() {
       d: ICON.close,
       size: 18,
       sw: 4
-    }))), /*#__PURE__*/React.createElement("div", {
+    })))), /*#__PURE__*/React.createElement("div", {
       className: "actions"
     }, /*#__PURE__*/React.createElement("button", {
       className: "act minor",
@@ -2234,6 +2644,8 @@ function App() {
           aspectRatio: ART.biomeTheme(b[0].rank, b[1].suit).night ? '390/420' : '390/360'
         }
       }, /*#__PURE__*/React.createElement(Art, {
+        live: true,
+        className: "rise",
         vb: "0 0 390 420",
         html: ART.scene(b[0].rank, b[1].suit)
       })), /*#__PURE__*/React.createElement("div", {
@@ -2254,6 +2666,7 @@ function App() {
       }, /*#__PURE__*/React.createElement("div", {
         className: "hero"
       }, /*#__PURE__*/React.createElement(Art, {
+        live: true,
         vb: "0 0 390 330",
         html: ART.hero(cr.cards[0], isRed(cr.cards[0]))
       })), /*#__PURE__*/React.createElement("div", {
@@ -2458,7 +2871,12 @@ function App() {
     default:
       body = Title();
   }
-  return /*#__PURE__*/React.createElement(React.Fragment, null, body, Overlay());
+  return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(Stage, {
+    id: screen,
+    dir: (from, to) => direction(from, to, sceneTarget)
+  }, body), /*#__PURE__*/React.createElement(Leave, {
+    id: overlay
+  }, Overlay()));
 }
 
 /* ============================================================
@@ -2599,7 +3017,8 @@ function SketchScreen({
     className: "screen",
     style: THEMES.sketch
   }, /*#__PURE__*/React.createElement(Plants, {
-    a: ART.K.sand
+    a: ART.K.sand,
+    still: true
   }), /*#__PURE__*/React.createElement(TopBar, {
     onHome: onHome,
     onHelp: onHelp

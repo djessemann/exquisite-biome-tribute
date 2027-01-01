@@ -372,6 +372,7 @@ function drawCards(deck, n){
   for(let i = 0; i < n; i++){
     if(d.length === 0) d = shuffle(buildDeck());
     out.push(d.pop());
+    markFresh(cardId(out[i]));       // so it gets dealt, not just shown
   }
   return [out, d];
 }
@@ -710,6 +711,228 @@ async function renderExport(rec){
 }
 
 /* ============================================================
+   MOTION
+
+   Three wrappers hold all of it, so game logic never waits on an animation:
+   state changes at once and the motion is laid over the top.
+
+   Stage      slides one screen over another, and carries a named card (see
+              Card's `move`) from its old place to its new one
+   Leave      lets an overlay or toast animate out after React removes it
+   markFresh  tells whatever mounts next that it was just drawn or just saved
+
+   Simple things (presses, pops, looping art) are CSS in index.html.
+   Everything here stands down when the device asks for reduced motion.
+   ============================================================ */
+const calm = () => !!window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+const OUT = 'cubic-bezier(.2,.8,.2,1)';
+const SLIDE_MS = 300, FLY_MS = 400;
+
+const cardId = c => c.rank + c.suit;
+const freshAt = new Map();
+const markFresh = id => freshAt.set(id, Date.now());
+// reading the mark uses it up, so a thing is only ever introduced once
+function takeFresh(id){
+  const at = freshAt.get(id) || 0;
+  freshAt.delete(id);
+  return Date.now() - at < 500;
+}
+
+const DEPTH = ['title', 'archive', 'record', 'biomeDraw', 'biomeReveal', 'biomeEntry', 'biomeName',
+  'creatureRow', 'creatureEntry', 'creatureName', 'sceneFrame', 'sceneEntry', 'creatureSketch', 'rotate', 'finalIntro', 'finalSketch'];
+/* 1 when play moves on, -1 when it goes back. Mostly the order above; the
+   exceptions are the loop to the next creature and the final scene, which
+   reuses the scene screens after finalIntro. */
+function direction(from, to, sceneTarget){
+  if(from === 'rotate' && to === 'creatureRow') return 1;
+  if(from === 'finalSketch' && to === 'archive') return 1;
+  if(sceneTarget === 'final'){
+    if(from === 'finalIntro' && to === 'sceneFrame') return 1;
+    if(from === 'sceneFrame' && to === 'finalIntro') return -1;
+  }
+  return DEPTH.indexOf(to) > DEPTH.indexOf(from) ? 1 : -1;
+}
+
+/* A still copy of an element about to be replaced, holding whatever pose its
+   animations had reached. */
+function freeze(node){
+  const copy = node.cloneNode(true);
+  const from = [node, ...node.querySelectorAll('*')], to = [copy, ...copy.querySelectorAll('*')];
+  const moving = new Set(node.getAnimations ? node.getAnimations({ subtree:true }).map(a => a.effect && a.effect.target) : []);
+  from.forEach((el, i) => {
+    if(moving.has(el)){
+      const cs = getComputedStyle(el);
+      ['transform', 'translate', 'rotate', 'scale', 'opacity'].forEach(p => { to[i].style[p] = cs[p]; });
+    }
+    if(el.tagName === 'CANVAS' && el.width){ to[i].width = el.width; to[i].height = el.height; to[i].getContext('2d').drawImage(el, 0, 0); }
+    if(el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && el.type !== 'file')) to[i].value = el.value;
+    if(el.scrollTop) to[i].dataset.top = el.scrollTop;
+  });
+  copy.classList.add('frozen');
+  copy.setAttribute('aria-hidden', 'true');
+  copy.inert = true;
+  return copy;
+}
+const restoreScroll = el => [el, ...el.querySelectorAll('[data-top]')].forEach(n => { if(n.dataset.top) n.scrollTop = +n.dataset.top; });
+
+/* Where each named card sits. Centers, because cards are tilted and a tilted
+   box's corners move. */
+function cardSpots(node){
+  const spots = new Map();
+  node.querySelectorAll('[data-move]').forEach(el => {
+    if(spots.has(el.dataset.move)) return;
+    const r = el.getBoundingClientRect();
+    spots.set(el.dataset.move, { el, x: r.left + r.width/2, y: r.top + r.height/2, w: el.offsetWidth,
+      tilt: parseFloat(el.style.getPropertyValue('--tilt')) || 0 });
+  });
+  return spots;
+}
+
+class Stage extends React.Component {
+  constructor(p){ super(p); this.ref = React.createRef(); this.cleanup = () => {}; }
+  getSnapshotBeforeUpdate(prev){
+    if(prev.id === this.props.id) return null;
+    this.cleanup();
+    const root = document.getElementById('root'), node = this.ref.current.firstElementChild;
+    if(calm() || !node || !node.animate) return { root };
+    const spots = cardSpots(node), copy = freeze(node);
+    return { root, spots, copy, top: root.scrollTop, box: this.ref.current.getBoundingClientRect() };
+  }
+  componentDidUpdate(prev, _, snap){
+    if(!snap) return;
+    snap.root.scrollTop = 0;              // every screen starts at its top
+    if(!snap.copy) return;
+    const fwd = this.props.dir(prev.id, this.props.id) > 0;
+    const stage = this.ref.current, screen = stage.firstElementChild;
+
+    const under = document.createElement('div');
+    under.className = 'leaving' + (fwd ? '' : ' over');
+    under.style.left = snap.box.left + 'px'; under.style.width = snap.box.width + 'px';
+    under.appendChild(snap.copy);
+    snap.root.before(under);
+    under.scrollTop = snap.top; restoreScroll(snap.copy);
+
+    const flights = this.fly(snap.spots, cardSpots(screen), snap.copy);
+    const t = { duration: SLIDE_MS, easing: OUT };
+    const slides = [
+      screen.animate([{ transform: `translateX(${fwd ? 100 : -25}%)` }, { transform:'translateX(0)' }], t),
+      snap.copy.animate([{ transform:'translateX(0)' }, { transform: `translateX(${fwd ? -25 : 100}%)` }], { ...t, fill:'forwards' }),
+    ];
+    // a double tap shouldn't also press whatever just slid into place
+    stage.style.pointerEvents = 'none';
+    const unlock = setTimeout(() => { stage.style.pointerEvents = ''; }, 180);
+    const gone = setTimeout(() => under.remove(), SLIDE_MS);
+    this.cleanup = () => {
+      clearTimeout(unlock); clearTimeout(gone);
+      stage.style.pointerEvents = '';
+      slides.forEach(a => a.cancel()); under.remove(); flights();
+      this.cleanup = () => {};
+    };
+  }
+  /* Cards present on both screens fly in a layer of their own, so the slide
+     underneath doesn't drag them about. */
+  fly(from, to, copy){
+    const layer = document.createElement('div');
+    layer.className = 'flying'; layer.setAttribute('aria-hidden', 'true');
+    const real = [];
+    to.forEach((b, key) => {
+      const a = from.get(key);
+      const seen = s => s.y > -s.w && s.y < innerHeight + s.w;
+      if(!a || !(seen(a) || seen(b))) return;
+      const h = b.el.offsetHeight, wrap = document.createElement('div'), card = b.el.cloneNode(true);
+      card.style.setProperty('--cw', b.w + 'px');
+      card.removeAttribute('data-move');
+      wrap.style.cssText = `left:${b.x - b.w/2}px;top:${b.y - h/2}px;width:${b.w}px;height:${h}px`;
+      wrap.appendChild(card); layer.appendChild(wrap);
+      wrap.animate([
+        { transform: `translate(${a.x - b.x}px, ${a.y - b.y}px) scale(${a.w / b.w}) rotate(${a.tilt - b.tilt}deg)` },
+        { transform: 'translate(0, 0) scale(1) rotate(0deg)' }], { duration: FLY_MS, easing: OUT });
+      b.el.style.visibility = 'hidden'; real.push(b.el);
+      const old = copy.querySelector(`[data-move="${key}"]`);
+      if(old) old.style.visibility = 'hidden';
+    });
+    if(!real.length) return () => {};
+    document.body.appendChild(layer);
+    // a card being dealt is still turning over when it lands, so wait for that
+    const land = () => { clearTimeout(timer); real.forEach(el => { el.style.visibility = ''; }); layer.remove(); };
+    const timer = setTimeout(land, layer.querySelector('.deal') ? 780 : FLY_MS);
+    return land;
+  }
+  componentWillUnmount(){ this.cleanup(); }
+  render(){ return <div className="stage" ref={this.ref}><React.Fragment key={this.props.id}>{this.props.children}</React.Fragment></div>; }
+}
+
+/* Keeps a copy on screen just long enough to animate away. */
+class Leave extends React.Component {
+  constructor(p){ super(p); this.ref = React.createRef(); }
+  getSnapshotBeforeUpdate(prev){
+    const node = this.ref.current.firstElementChild;
+    return prev.id && prev.id !== this.props.id && node && !calm() ? freeze(node) : null;
+  }
+  componentDidUpdate(prev, _, copy){
+    if(!copy) return;
+    copy.classList.add('closing');
+    document.body.appendChild(copy);
+    restoreScroll(copy);
+    setTimeout(() => copy.remove(), 200);
+  }
+  render(){ return <div ref={this.ref} style={{ display:'contents' }}>{this.props.children}</div>; }
+}
+
+/* Taps on flat, full-width controls can't shrink them without opening a gap,
+   so a disc spreads from the finger instead. */
+document.addEventListener('pointerdown', e => {
+  const el = e.target.closest && e.target.closest('.act, .tool-btn, .option, button.band');
+  if(!el || el.disabled || calm() || !el.animate) return;
+  const r = el.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const size = 2 * Math.hypot(Math.max(x, r.width - x), Math.max(y, r.height - y));
+  const disc = document.createElement('span');
+  disc.className = 'tap';
+  disc.style.cssText = `left:${x - size/2}px;top:${y - size/2}px;width:${size}px;height:${size}px`;
+  el.appendChild(disc);
+  disc.animate([{ transform:'scale(.1)', opacity:.28 }, { opacity:.28, offset:.6 }, { transform:'scale(1)', opacity:0 }],
+    { duration: 420, easing: OUT }).onfinish = () => disc.remove();
+}, { passive:true });
+document.addEventListener('touchstart', () => {}, { passive:true });   // iOS only applies :active if something listens
+
+let launched = false;    // the title art grows in once, when the app opens
+
+function Status({ id, done }){
+  const [stamp] = useState(() => done && takeFresh(id));
+  return done ? <span className={'pill done' + (stamp ? ' stamp' : '')}><Tick />Written</span>
+    : <span className="pill">Write</span>;
+}
+
+/* Natural Selection, acted out: the row starts in its old order, then the
+   left-most card lifts over to the far right and the others close up. */
+function NewOrder({ cards }){
+  const row = useRef(null);
+  useEffect(() => {
+    if(calm() || !window.IntersectionObserver) return;
+    const cells = [...row.current.children], x = cells.map(c => c.offsetLeft);
+    const t = { duration: 700, delay: 350, easing:'cubic-bezier(.45,.05,.2,1)', fill:'backwards' };
+    const moves = cells.map((cell, i) => {
+      const el = cell.firstElementChild, dx = x[(i + 1) % 3] - x[i];
+      if(i < 2) return el.animate([{ transform:`translateX(${dx}px)` }, { transform:'none' }], t);
+      el.style.zIndex = 1;
+      return el.animate([{ transform:`translate(${dx}px, 0)` },
+        { transform:`translate(${dx/2}px, -34px) scale(1.08)` }, { transform:'translate(0, 0)' }], t);
+    });
+    moves.forEach(m => m.pause());
+    const io = new IntersectionObserver(([e]) => { if(e.isIntersecting){ io.disconnect(); moves.forEach(m => m.play()); } }, { threshold:.5, rootMargin:'0px 0px -76px' });   // the action bar covers the bottom 76px
+    io.observe(row.current);
+    return () => { io.disconnect(); moves.forEach(m => m.cancel()); };
+  }, []);
+  return (
+    <div className="order" ref={row}>{cards.map((c, i) =>
+      <div key={i}>
+        <div className="seat"><Card card={c} tilt={i === 2 ? 7 : 0} move={'c' + i} /></div>
+        <div className="slot-label">{ROLES[i].title}</div>
+      </div>)}</div>
+  );
+}
+
+/* ============================================================
    PRESENTATIONAL COMPONENTS
    ============================================================ */
 /* Color follows role everywhere: the writing screen for a card and that
@@ -746,8 +969,16 @@ function screenTheme(screen, round, creature, roleKey, rec){
   return THEMES[screen] || THEMES.archive;
 }
 
-function Art({ html, vb = '-50 -50 100 100', ...rest }){
-  return <svg aria-hidden="true" viewBox={vb} {...rest} dangerouslySetInnerHTML={{ __html: html }} />;
+/* `live` art moves, but only while it's on screen. */
+function Art({ html, vb = '-50 -50 100 100', live, className, ...rest }){
+  const ref = useRef(null);
+  useEffect(() => {
+    if(!live || calm() || !window.IntersectionObserver) return;
+    const io = new IntersectionObserver(([e]) => ref.current && ref.current.classList.toggle('live', e.isIntersecting));
+    io.observe(ref.current);
+    return () => io.disconnect();
+  }, []);
+  return <svg ref={ref} aria-hidden="true" viewBox={vb} className={className} {...rest} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 /* Headings have a fixed slot, so type shrinks until the longest word fits on
    one line, and a bit further for long names. Sizes are for a 390px screen and
@@ -768,14 +999,19 @@ function splitPrompt(roleKey, text){
   return roleKey === 'habits' && i > 0 ? [text.slice(0, i + 1), text.slice(i + 2)] : [text];
 }
 
-function Card({ card, variant = '', tilt = 0 }){
-  const style = tilt ? { '--tilt': tilt + 'deg' } : undefined;
-  if(!card) return <div className={'card back ' + variant} style={style}><Art html={ART.cardBack} vb="-61 -86.6 122 173.2" /></div>;
+/* `move` names a card so it can travel between screens (see Stage). Keyed by
+   its face, so a redraw is a new card and gets dealt as one. */
+function Card(props){ return <CardFace key={props.card ? cardId(props.card) : 'back'} {...props} />; }
+function CardFace({ card, variant = '', tilt = 0, move, delay = 0 }){
+  const [deal] = useState(() => !!card && takeFresh(cardId(card)));
+  const style = { '--tilt': tilt + 'deg', '--d': delay + 'ms' };
+  if(!card) return <div className={'card back ' + variant} style={style} data-move={move}><Art html={ART.cardBack} vb="-61 -86.6 122 173.2" /></div>;
   return (
-    <div className={'card ' + variant + (isRed(card) ? ' red' : '')} style={style}
+    <div className={'card ' + variant + (isRed(card) ? ' red' : '') + (deal ? ' deal' : '')} style={style} data-move={move}
       role="img" aria-label={`${card.rank} of ${card.suit}`}>
       <span className="rk">{card.rank}</span>
       <Art className="st" html={`<path d="${ART.SUIT[card.suit]}" fill="currentColor"/>`} />
+      {deal && <span className="flip-back"><Art html={ART.cardBack} vb="-61 -86.6 122 173.2" /></span>}
     </div>
   );
 }
@@ -808,8 +1044,8 @@ function TopBar({ onHome, onBack, mid, onHelp, right }){
     </div>
   );
 }
-function Plants({ a, b }){
-  return <div className="art"><Art className="plants" vb="0 0 390 420" html={ART.plants(a, b)} /></div>;
+function Plants({ a, b, still }){
+  return <div className="art"><Art live={!still} className="plants" vb="0 0 390 420" html={ART.plants(a, b)} /></div>;
 }
 function BiomeTiles({ cards, onNavy }){
   const prompts = biomePrompts(cards);
@@ -950,6 +1186,7 @@ function App(){
     setScreen('creatureEntry');
   }
   function saveRole(){
+    markFresh('role:' + roleKey);
     edit((s, r) => {
       const cr = r.creatures[r.creatureIndex];
       cr.entries[roleKey] = draft;
@@ -1113,8 +1350,7 @@ function App(){
     const meta = document.querySelector('meta[name="theme-color"]');
     if(meta) meta.setAttribute('content', look['--bg']);
   }, [look['--bg']]);
-  // each screen starts at its top, not wherever the last one was scrolled to
-  useEffect(() => { document.getElementById('root').scrollTop = 0; }, [screen, roleKey]);
+  useEffect(() => { if(screen !== 'title') launched = true; }, [screen]);
 
   const submitOnEnter = (ok, fn) => e => { if(e.key === 'Enter' && ok){ e.preventDefault(); fn(); } };
 
@@ -1122,7 +1358,7 @@ function App(){
     return (
       <div className="screen" style={look}>
         <div className="title-head"><h1>Exquisite<br/>Biome</h1></div>
-        <div className="title-stage"><Art vb="0 262 390 428" preserveAspectRatio="xMidYMax meet" html={ART.title} /></div>
+        <div className="title-stage"><Art live className={launched ? undefined : "intro"} vb="0 262 390 428" preserveAspectRatio="xMidYMax meet" html={ART.title} /></div>
         <div className="title-panel">
           <p>A game of speculative biology<br/>By Caro Asercion</p>
           {saved && <button className="btn yellow block" style={{minHeight:'64px', fontSize:'36px'}} onClick={resume}>Resume expedition</button>}
@@ -1149,7 +1385,7 @@ function App(){
             environment in which your creatures dwell.</p>
         </div>
         <div className="hand" style={{justifyContent:'center', margin:'clamp(20px, 5vh, 44px) 0 40px'}}>
-          <Card variant="lg" tilt={-6} /><Card variant="lg" tilt={5} />
+          <Card variant="lg" tilt={-6} move="b0" /><Card variant="lg" tilt={5} move="b1" />
         </div>
         <div className="actions"><button className="act" onClick={drawBiome}>Draw two cards</button></div>
       </div>
@@ -1163,18 +1399,18 @@ function App(){
       <div className="screen" style={look}>
         <TopBar onHome={onHome} mid="Your biome" onHelp={help} />
         <div className="pad" style={{paddingTop:'10px'}}>
-          <h1 style={fit(env, 112)}>{env}</h1>
+          <h1 key={env} className="swap-in" style={fit(env, 112)}>{env}</h1>
           <div className="facts" style={{marginTop:'14px'}}>
-            <div className="lines">{facts.map((f, i) => <div key={i}>{f}</div>)}</div>
+            <div className="lines">{facts.map(f => <div key={f} className="swap-in">{f}</div>)}</div>
             <div className="hand">
               {cards.map((c, i) =>
                 <button key={i} className="draw-slot" aria-label={`Redraw the ${c.rank} of ${c.suit}`} onClick={() => redrawBiomeCard(i)}>
-                  <Card card={c} variant="sm" tilt={i ? 4 : -4} /><span>Redraw</span>
+                  <Card card={c} variant="sm" tilt={i ? 4 : -4} move={'b' + i} delay={i * 70} /><span>Redraw</span>
                 </button>)}
             </div>
           </div>
         </div>
-        <div className="scene"><Art vb="0 0 390 420" html={ART.scene(cards[0].rank, cards[1].suit)} /></div>
+        <div className="scene"><Art live key={cards.map(cardId).join()} className="rise" vb="0 0 390 420" html={ART.scene(cards[0].rank, cards[1].suit)} /></div>
         <div className="actions">
           <button className="act" onClick={() => { setDraft(round.biome.body); setScreen('biomeEntry'); }}>Describe the biome</button>
         </div>
@@ -1217,6 +1453,8 @@ function App(){
     const go = () => {
       const v = draft.trim();
       edit((s, r) => { r.biome.name = v; });
+      // the creature cards were drawn with the biome; this is where they're dealt
+      creature.cards.forEach(c => markFresh(cardId(c)));
       setDraft('');
       setScreen('creatureRow');
     };
@@ -1231,7 +1469,7 @@ function App(){
             onChange={e => setDraft(e.target.value)} onKeyDown={submitOnEnter(valid, go)} />
           <button className="btn block" disabled={!valid} onClick={go}>Continue</button>
         </div>
-        <div className="scene"><Art vb="0 0 390 420" html={ART.scene(cards[0].rank, cards[1].suit)} /></div>
+        <div className="scene"><Art live vb="0 0 390 420" html={ART.scene(cards[0].rank, cards[1].suit)} /></div>
       </div>
     );
   }
@@ -1252,11 +1490,9 @@ function App(){
         <div className="row3" style={{marginTop:'48px'}}>
           {ROLES.map((role, i) =>
             <button key={role.key} className="slot" onClick={() => openRole(role.key)}>
-              <Card card={creature.cards[i]} tilt={[-5, 2, 6][i]} />
+              <Card card={creature.cards[i]} tilt={[-5, 2, 6][i]} move={'c' + i} delay={160 + i * 110} />
               <span className="slot-label">{role.title}</span>
-              {creature.done[role.key]
-                ? <span className="pill done"><Tick />Written</span>
-                : <span className="pill">Write</span>}
+              <Status key={role.key + creature.done[role.key]} id={'role:' + role.key} done={creature.done[role.key]} />
             </button>
           )}
         </div>
@@ -1279,15 +1515,15 @@ function App(){
     const card = creature.cards[p];
     return (
       <div className="screen" style={look}>
-        <div className="art"><Art className="entry-art" vb="0 0 390 300"
+        <div className="art"><Art key={cardId(card)} className="entry-art" vb="0 0 390 300"
           html={ART.place('translate(360 290) rotate(-10)', ART.frond(230,5,22,ROLE_BAND[roleKey].plant,-.2))
-            + ART.place('translate(264 168) scale(1.95) rotate(4)', ART.promptArt(roleKey, card.rank, isRed(card)))} /></div>
+            + ART.part('pop', ART.place('translate(264 168) scale(1.95) rotate(4)', ART.promptArt(roleKey, card.rank, isRed(card))))} /></div>
         <TopBar mid={`Card ${p + 1} of 3`} onBack={() => {
           if(draft !== creature.entries[roleKey]) setOverlay('goback');
           else { setRoleKey(null); setScreen('creatureRow'); }
         }} />
-        <div className="entry-card"><Card card={card} variant="lg" tilt={-5} /></div>
-        <div className="pad prompts">
+        <div className="entry-card"><Card card={card} variant="lg" tilt={-5} move={'c' + p} /></div>
+        <div key={cardId(card)} className="pad prompts swap-in">
           <span className="sr">{role.title}</span>
           <Prompts roleKey={roleKey} card={card} />
         </div>
@@ -1316,14 +1552,14 @@ function App(){
         <div className="pad stack" style={{paddingTop:'10px', paddingBottom:'20px'}}>
           <h1>Give this species a name.</h1>
           <div className="hand" style={{margin:'6px 0 8px'}}>
-            {creature.cards.map((c, i) => <Card key={i} card={c} variant="md" tilt={[-4, 2, 5][i]} />)}
+            {creature.cards.map((c, i) => <Card key={i} card={c} variant="md" tilt={[-4, 2, 5][i]} move={'c' + i} />)}
           </div>
           <input className="name-field" aria-label="Name" maxLength={NAME_LIMIT} value={draft} placeholder="Name"
             autoCapitalize="words" autoComplete="off" enterKeyHint="done"
             onChange={e => setDraft(e.target.value)} onKeyDown={submitOnEnter(valid, go)} />
           <button className="btn yellow block" disabled={!valid} onClick={go}>Continue</button>
         </div>
-        <div className="scene" style={{flexBasis:'min(78vw, 370px)'}}><Art vb="0 0 390 330" html={ART.hero(creature.cards[0], isRed(creature.cards[0]))} /></div>
+        <div className="scene" style={{flexBasis:'min(78vw, 370px)'}}><Art live vb="0 0 390 330" html={ART.hero(creature.cards[0], isRed(creature.cards[0]))} /></div>
       </div>
     );
   }
@@ -1381,7 +1617,7 @@ function App(){
           {target.promptCard
             ? <>
                 <button className={'option' + (target.usePrompt ? ' on' : '')} aria-pressed={target.usePrompt} onClick={toggleScenePrompt}>
-                  <Card card={target.promptCard} variant="sm" />
+                  <Card card={target.promptCard} variant="sm" move="s" />
                   <span className="what" style={{fontSize:'21px'}}>{SCENE_RANK[target.promptCard.rank]}</span>
                   <span className="tick">{target.usePrompt && <Tick size={24} />}</span>
                 </button>
@@ -1420,7 +1656,7 @@ function App(){
           </div>
           {target.promptCard && target.usePrompt &&
             <div className="facts" style={{justifyContent:'flex-start', alignItems:'center', gap:'16px'}}>
-              <span style={{marginLeft:'4px'}}><Card card={target.promptCard} variant="sm" /></span>
+              <span style={{marginLeft:'4px'}}><Card card={target.promptCard} variant="sm" move="s" /></span>
               <div><div className="label">Scene prompt</div><h3>{SCENE_RANK[target.promptCard.rank]}</h3></div>
             </div>}
         </div>
@@ -1449,9 +1685,7 @@ function App(){
         </div>
         <div className="pad" style={{background:ART.K.yellow, color:ART.K.navy, paddingTop:'18px', paddingBottom:'24px'}}>
           <h3 style={{marginBottom:'12px'}}>After</h3>
-          <div className="order">{after.map((c, i) =>
-            <div key={i}><div style={{display:'flex', justifyContent:'center'}}><Card card={c} tilt={i === 2 ? 7 : 0} /></div>
-              <div className="slot-label">{ROLES[i].title}</div></div>)}</div>
+          <NewOrder cards={after} />
         </div>
         <p className="pad" style={{paddingTop:'24px', paddingBottom:'28px'}}>As you create this new animal, consider how it coexists with the previous species. Are
           they predator and prey? Do they have a symbiotic relationship? Do they ignore each other,
@@ -1484,11 +1718,11 @@ function App(){
         })}
         <input ref={restoreInputRef} type="file" accept=".json,application/json"
           style={{display:'none'}} onChange={onRestoreFile} />
-        {toast &&
-          <div className="toast" role="status">
+        <Leave id={toast}>{toast &&
+          <div key={toast} className="toast" role="status">
             <span>{toast}</span>
             <button className="iconbtn" aria-label="Dismiss" onClick={() => setToast(null)}><Icon d={ICON.close} size={18} sw={4} /></button>
-          </div>}
+          </div>}</Leave>
         <div className="actions">
           <button className="act minor" style={{flex:1, background:ART.K.pink, color:ART.K.navy}} onClick={requestRestore}>{archive.length ? 'Restore' : 'Restore archive'}</button>
           {archive.length > 0 && <button className="act" style={{fontSize:'28px'}} onClick={exportArchive}>Save archive</button>}
@@ -1520,7 +1754,7 @@ function App(){
                 <h1 style={fit(ri ? place : rec.name, 112)}>{ri ? place : rec.name}</h1>
                 <p className="lede" style={{marginTop:'10px', fontWeight:600}}>{fmtDate(rec.createdAt)}</p>
               </div>
-              <div className="scene" style={{aspectRatio: ART.biomeTheme(b[0].rank, b[1].suit).night ? '390/420' : '390/360'}}><Art vb="0 0 390 420" html={ART.scene(b[0].rank, b[1].suit)} /></div>
+              <div className="scene" style={{aspectRatio: ART.biomeTheme(b[0].rank, b[1].suit).night ? '390/420' : '390/360'}}><Art live className="rise" vb="0 0 390 420" html={ART.scene(b[0].rank, b[1].suit)} /></div>
               <div className="panel" style={{background:ART.K.navy, color:ART.K.white, alignItems:'stretch', gap:'16px'}}>
                 <BiomeTiles cards={b} onNavy />
                 {r.biome.body && <p className="body-text selectable">{r.biome.body}</p>}
@@ -1528,7 +1762,7 @@ function App(){
 
               {named.map((cr, ci) =>
                 <div key={ci}>
-                  <div className="hero"><Art vb="0 0 390 330" html={ART.hero(cr.cards[0], isRed(cr.cards[0]))} /></div>
+                  <div className="hero"><Art live vb="0 0 390 330" html={ART.hero(cr.cards[0], isRed(cr.cards[0]))} /></div>
                   <div className="nameband"><h2 style={fit(cr.name, 104)}>{cr.name}</h2><p>Species {ci + 1} of {named.length} from {place}</p></div>
                   {ROLES.map((role, i) =>
                     <div key={role.key} className="band" style={{'--b':ROLE_BAND[role.key].bg, '--i':ROLE_BAND[role.key].ink}}>
@@ -1645,7 +1879,10 @@ function App(){
     case 'record':         body = Record(); break;
     default:               body = Title();
   }
-  return <>{body}{Overlay()}</>;
+  return <>
+    <Stage id={screen} dir={(from, to) => direction(from, to, sceneTarget)}>{body}</Stage>
+    <Leave id={overlay}>{Overlay()}</Leave>
+  </>;
 }
 
 /* ============================================================
@@ -1765,7 +2002,7 @@ function SketchScreen({ title, onDone, onHome, onHelp }){
       <Icon d={d} size={18} />{label}</button>;
   return (
     <div className="screen" style={THEMES.sketch}>
-      <Plants a={ART.K.sand} />
+      <Plants a={ART.K.sand} still />
       <TopBar onHome={onHome} onHelp={onHelp} />
       <div className="pad" style={{paddingTop:'10px', paddingBottom:'24px'}}><h1 style={fit(title, 84)}>{title}</h1></div>
       <div className="sketch-paper">

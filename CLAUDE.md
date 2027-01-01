@@ -46,7 +46,7 @@ and chunky cut-out shapes.
 - Colors come from `ART.K` in `art.js`; `index.html` mirrors them as CSS variables.
   Add to the palette rather than using one-off hex values.
 - No outlines, hairlines, shadows, gradients, rounded boxes or pill shapes. No
-  small tracked-out capitals. No animation unless asked.
+  small tracked-out capitals.
 - Each card role has one color everywhere, on its writing screen and in the
   journal: description yellow, feature pink, habits green (`ROLE_BAND`).
 - Scenes are drawn from the biome cards: rank picks the place, the second card's
@@ -54,6 +54,19 @@ and chunky cut-out shapes.
 - All art is original to this app. Don't copy or imitate Si Sweetman's.
 - The PNG export (`paintExport`) is drawn on canvas separately from the journal
   screen. Change both together.
+
+### Motion
+
+- Quick and light: about 0.15 to 0.4 seconds, no waiting. State changes at once
+  and motion is laid over it, so never delay game logic for an animation.
+- Screen changes, travelling cards and exits live in the MOTION section of
+  `app.src.jsx` (`Stage`, `Leave`, `markFresh`). Give a card the same `move` name
+  on two screens and it flies between them.
+- A new screen needs a place in `DEPTH`, which decides which way it slides.
+- Presses, pops and looping art are CSS in `index.html`. Use `translate`, `rotate`
+  and `scale` there, not `transform`, which would wipe out an element's own tilt.
+- Looping art needs the `live` prop on `Art`, and only runs while on screen.
+- Everything must stand down under `prefers-reduced-motion` (`calm()` in JS).
 
 Red is **mechanical, not decorative**: the "distinctive feature" table is selected
 by card *color*, not suit. Use red only for hearts and diamonds, and keep the
