@@ -246,6 +246,113 @@
   .tool-btn{ flex:1; min-height:56px; display:flex; align-items:center; justify-content:center; gap:8px; background:#F4DEB4; color:var(--navy); font-weight:700; }
   .tool-btn.active{ background:var(--navy); color:#fff; }
   .tool-btn:disabled{ color:#625A45; }
+
+  /* ---------- motion ----------
+     Quick in, quicker out. These use translate / rotate / scale rather than
+     transform, so they add to an element's own tilt or position instead of
+     replacing it. Screen changes and travelling cards are in app.src.jsx. */
+  :root{ --out:cubic-bezier(.2,.8,.2,1); --spring:cubic-bezier(.34,1.5,.5,1); }
+  #root{ position:relative; z-index:1; }
+  .stage{ min-height:100%; display:flex; width:100%; max-width:var(--col); margin:0 auto; overflow-x:clip; }
+  .leaving{ position:fixed; z-index:0; top:0; height:100%; height:100dvh; overflow:hidden; pointer-events:none; }
+  .leaving.over{ z-index:2; }
+  .leaving > .screen{ min-height:100%; }
+  .flying{ position:fixed; inset:0; z-index:50; overflow:hidden; pointer-events:none; }
+  .flying > div{ position:absolute; }
+  .frozen, .frozen *{ animation:none !important; transition:none !important; }
+
+  /* presses: down at once, back with a little spring */
+  .btn, .iconbtn, .share, .pill, .option, .slot .card, .draw-slot .card{ transition:scale .22s var(--spring), translate .22s var(--spring), background-color .15s, color .15s, opacity .15s; }
+  .btn:active, .share:active{ scale:.95; transition-duration:.05s; }
+  .iconbtn:active{ scale:.82; transition-duration:.05s; }
+  .option:active{ scale:.98; transition-duration:.05s; }
+  .slot:active .card, .draw-slot:active .card{ scale:.93; transition-duration:.05s; }
+  .slot:active .pill{ scale:.9; transition-duration:.05s; }
+  .btn:disabled, .iconbtn:disabled, .share:disabled{ scale:1; }
+  @media (hover:hover){
+    .slot:hover:not(:active) .card, .draw-slot:hover:not(:active) .card{ translate:0 -6px; }
+    .btn:hover:not(:active):not(:disabled), .share:hover:not(:active):not(:disabled){ scale:1.03; }
+  }
+  .act, .tool-btn, .option, button.band{ position:relative; overflow:hidden; }
+  .act, .tool-btn{ transition:background-color .2s, color .15s; }
+  .tap{ position:absolute; border-radius:50%; background:currentColor; pointer-events:none; }
+  .share:disabled{ animation:working .7s ease-in-out infinite alternate; }
+  @keyframes working{ to{ opacity:.35; } }
+  .screen{ transition:background-color .3s; }
+
+  /* dealing: a card turns over as it lands */
+  .flip-back{ position:absolute; inset:0; overflow:hidden; border-radius:inherit; opacity:0; }
+  .flip-back svg{ width:100%; height:100%; }
+  .deal{ animation:deal .5s var(--d, 0ms) backwards; }
+  .deal .flip-back{ animation:unback .5s var(--d, 0ms) backwards; }
+  @keyframes deal{
+    0%{ transform:perspective(800px) translateY(-14px) rotate(var(--tilt)) rotateY(180deg); animation-timing-function:ease-in; }
+    45%{ transform:perspective(800px) translateY(-22px) rotate(var(--tilt)) rotateY(90deg); animation-timing-function:var(--out); }
+    100%{ transform:perspective(800px) translateY(0) rotate(var(--tilt)) rotateY(0deg); }
+  }
+  @keyframes unback{ 0%, 44.9%{ opacity:1; } 45%, 100%{ opacity:0; } }
+  .seat{ display:flex; justify-content:center; position:relative; }
+
+  .swap-in{ animation:swap-in .32s var(--out) backwards; }
+  @keyframes swap-in{ from{ translate:0 14px; opacity:0; } }
+  .stamp{ animation:stamp .34s .24s var(--spring) backwards; }
+  .option .tick svg{ animation:stamp .24s var(--spring) backwards; }
+  @keyframes stamp{ from{ scale:.3; opacity:0; } }
+
+  .overlay.confirm{ animation:fade .16s backwards; }
+  .confirm-box{ animation:box-in .28s var(--spring) backwards; }
+  .overlay.help{ animation:sheet-in .3s var(--out) backwards; }
+  .toast{ animation:toast-in .28s var(--spring) backwards; }
+  @keyframes fade{ from{ opacity:0; } }
+  @keyframes box-in{ from{ translate:0 48px; scale:.94; } }
+  @keyframes sheet-in{ from{ translate:0 100%; } }
+  @keyframes toast-in{ from{ translate:0 30px; opacity:0; } }
+  .closing{ pointer-events:none; }
+  .closing.confirm{ animation:fade-out .15s forwards !important; }
+  .closing.confirm .confirm-box{ animation:box-out .15s ease-in forwards !important; }
+  .closing.help{ animation:sheet-out .2s ease-in forwards !important; }
+  .closing.toast{ animation:fade-out .15s forwards !important; }
+  @keyframes fade-out{ to{ opacity:0; } }
+  @keyframes box-out{ to{ translate:0 24px; } }
+  @keyframes sheet-out{ to{ translate:0 100%; } }
+
+  /* art: arrivals */
+  .sway, .amoeba, .pop, .bob{ transform-box:fill-box; transform-origin:50% 50%; }
+  .sway{ transform-origin:50% 100%; }
+  .pop{ animation:pop .4s .12s var(--spring) backwards; }
+  @keyframes pop{ from{ scale:.5; rotate:-14deg; opacity:0; } }
+  .rise > *{ animation:rise .55s var(--out) backwards; }
+  .rise > :nth-child(n+3){ animation-delay:.05s; }
+  .rise > :nth-child(n+5){ animation-delay:.1s; }
+  .rise > :nth-child(n+7){ animation-delay:.15s; }
+  @keyframes rise{ from{ translate:0 70px; } }
+  .rise > .sky{ animation:sky-up 1.1s .1s var(--out) backwards; }
+  @keyframes sky-up{ from{ translate:0 200px; } }
+  .intro .sway{ animation:grow .8s var(--out) backwards; }
+  .intro .amoeba{ animation:pop .6s .25s var(--spring) backwards; }
+  @keyframes grow{ from{ scale:.7 0; } }
+
+  /* art: slow loops, which only run while the art is on screen (class "live") */
+  .live .sway{ animation:sway 7s ease-in-out infinite; }
+  .live > :nth-child(even) .sway{ animation-duration:8.5s; animation-direction:reverse; }
+  .live .drift{ animation:drift 6s ease-in-out infinite; }
+  .live .star{ animation:twinkle 3.2s ease-in-out infinite; }
+  .live > .star:nth-child(even){ animation-delay:-1.4s; }
+  .live .bob{ animation:bob 5s ease-in-out infinite; }
+  .live .amoeba{ animation:ooze 9s ease-in-out infinite; }
+  .live .organelles{ animation:float 7s ease-in-out infinite; }
+  .live.intro .sway{ animation:grow .8s var(--out) backwards, sway 7s .8s ease-in-out infinite; }
+  .live.intro .amoeba{ animation:pop .6s .25s var(--spring) backwards, ooze 9s .9s ease-in-out infinite; }
+  @keyframes sway{ 25%{ rotate:1.8deg; } 75%{ rotate:-1.8deg; } }
+  @keyframes drift{ 50%{ translate:-14px 0; } }
+  @keyframes twinkle{ 50%{ opacity:.25; } }
+  @keyframes bob{ 50%{ translate:0 -7px; rotate:2deg; } }
+  @keyframes ooze{ 30%{ scale:1.035 .97; rotate:3deg; } 65%{ scale:.97 1.03; rotate:-2deg; } }
+  @keyframes float{ 35%{ translate:3px -3px; } 70%{ translate:-3px 2px; } }
+
+  @media (prefers-reduced-motion: reduce){
+    *, *::before, *::after{ animation:none !important; transition:none !important; }
+  }
 </style>
 </head>
 <body>

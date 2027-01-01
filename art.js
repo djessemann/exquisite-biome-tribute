@@ -6,6 +6,9 @@
    House style: flat cut-paper shapes. No outlines, gradients or shadows, and
    round ends on every stroke. All of it is original to this app.
 
+   Some parts carry a class (sway, drift, star, sky, amoeba, bob, pop). Those are
+   hooks for the motion CSS in index.html and mean nothing anywhere else.
+
    Red (#BC2F27) belongs to hearts and diamonds alone. Never use it here. */
 const ART = (() => {
   const K = {
@@ -22,13 +25,14 @@ const ART = (() => {
   const C = (x, y, r, f) => `<circle cx="${r1(x)}" cy="${r1(y)}" r="${r1(r)}" fill="${f}"/>`;
   const E = (x, y, rx, ry, f, rot = 0) => `<ellipse cx="${x}" cy="${y}" rx="${rx}" ry="${ry}" fill="${f}"${rot ? ` transform="rotate(${rot} ${x} ${y})"` : ''}/>`;
   const G = (t, b) => `<g transform="${t}">${b}</g>`;
+  const M = (cls, b) => `<g class="${cls}">${b}</g>`; // a part that can move
   const both = b => b + G('scale(-1 1)', b);          // mirror across x = 0
   const many = (a, fn) => a.map(fn).join('');
 
   const AMOEBA = 'M165.4 76.1C169.5 80.9 170.5 89.4 169.3 95.5C168.1 101.7 162.1 108.1 158.3 113.1C154.4 118.1 150 121.8 146.4 125.7C142.7 129.7 140.1 133.8 136.4 136.9C132.6 140 128.2 142.4 123.8 144.4C119.5 146.4 115 146.8 110.3 148.8C105.5 150.7 101.2 153.9 95.6 156.1C90 158.2 82.4 162.2 76.5 161.6C70.7 161 63.4 157.4 60.2 152.4C57 147.4 57.3 137.8 57.3 131.5C57.3 125.2 60.8 119.3 60.3 114.5C59.8 109.7 57.2 107.5 54.4 102.9C51.6 98.4 45.5 93.1 43.6 87.3C41.7 81.6 41.3 74 43.1 68.4C44.9 62.8 49.9 57.8 54.4 53.7C58.9 49.7 64.4 46.2 69.9 44C75.5 41.9 81.9 39.9 87.5 40.7C93.2 41.5 99.6 45.3 104 48.9C108.5 52.6 110.8 59.5 114.3 62.6C117.7 65.7 119.5 67 124.5 67.7C129.6 68.5 137.8 65.7 144.6 67.1C151.4 68.5 161.2 71.4 165.4 76.1Z';
   function amoeba(body, a, b, c){
-    return P(AMOEBA, body) + C(112,87,18,a) + C(112,87,7,b) + C(79,110,13,c) + C(104,126,7,a)
-      + C(129,111,5,c) + C(87,78,6,c) + C(66,88,3.5,a);
+    return M('amoeba', P(AMOEBA, body) + M('organelles', C(112,87,18,a) + C(112,87,7,b) + C(79,110,13,c) + C(104,126,7,a)
+      + C(129,111,5,c) + C(87,78,6,c) + C(66,88,3.5,a)));
   }
   /* Seaweed-like plant: a stem with pairs of fat curved arms. */
   function frond(L, n, w, c, bend = .25, spread = 1){
@@ -44,7 +48,7 @@ const ART = (() => {
         s += `<path d="M${r1(p[0])} ${r1(p[1])}q${r1(sd*l*.62)} ${r1(l*.1)} ${r1(sd*l)} ${r1(-l*.62)}" stroke-width="${r1(w * (1 - .25 * t))}"/>`;
       }
     }
-    return `<g fill="none" stroke="${c}" stroke-linecap="round" stroke-linejoin="round">${s}</g>`;
+    return `<g class="sway" fill="none" stroke="${c}" stroke-linecap="round" stroke-linejoin="round">${s}</g>`;
   }
   function flower(r, n, c, cc){
     let s = '';
@@ -55,7 +59,7 @@ const ART = (() => {
   function wave(w, y, a, n, sw, c, ph = 0){
     const st = w / n; let d = `M${r1(-st + ph)} ${y}`;
     for(let i = 0; i < n + 2; i++) d += `q${r1(st/4)} ${-a} ${r1(st/2)} 0t${r1(st/2)} 0`;
-    return S(d, c, sw);
+    return G('', M('drift', S(d, c, sw)));
   }
   const MOON = 'M16 -46A50 50 0 1 0 46 22A40 40 0 1 1 16 -46Z';
   const moon = (x, y, s, c) => G(`translate(${x} ${y}) scale(${s})`, P(MOON, c));
@@ -63,7 +67,7 @@ const ART = (() => {
   const leafShape = 'M0 0C-70 -60 -74 -170 0 -250C74 -170 70 -60 0 0Z';
   const leaf = (c, v) => P(leafShape, c) + S('M0 0V-214M0 -60L-36 -96M0 -60L36 -96M0 -110L-40 -146M0 -110L40 -146M0 -160L-26 -188M0 -160L26 -188', v, 8);
   const pine = (x, y, s, c) => G(`translate(${x} ${y}) scale(${s})`, P('M0 -74L20 -28H-20ZM0 -50L25 0H-25Z', c));
-  const cattail = (x, y, h, c, c2, lean = 0) => G(`translate(${x} ${y}) rotate(${lean})`, S(`M0 0V${-h}`, c, 7) + S(`M0 ${-h + 4}V${-h - 40}`, c2, 20));
+  const cattail = (x, y, h, c, c2, lean = 0) => G(`translate(${x} ${y}) rotate(${lean})`, M('sway', S(`M0 0V${-h}`, c, 7) + S(`M0 ${-h + 4}V${-h - 40}`, c2, 20)));
   const tree = (x, y, s, c, t) => G(`translate(${x} ${y}) scale(${s})`, S('M0 0V-70M0 -36L18 -58', t, 13) + C(0,-108,46,c) + C(-32,-84,30,c) + C(32,-82,30,c));
   const grass = (x, y, s, c) => G(`translate(${x} ${y}) scale(${s})`, P('M-34 0C-40 -30 -52 -48 -62 -58C-40 -54 -26 -40 -18 -22C-20 -52 -22 -74 -10 -98C2 -70 2 -44 2 -24C10 -46 24 -62 46 -70C32 -50 30 -24 30 0Z', c));
   function cactus(x, y, s, c, fl, fc){
@@ -101,10 +105,10 @@ const ART = (() => {
      390 wide, ground line at 420, sky above. The sun or moon sits at (sx, sy);
      `low` is the height of the horizon it rises from or sets behind. */
   function skyObject(time, sx, sy, low, dayColor){
-    if(time === 'spades') return moon(sx, sy, 1.08, K.pale) + many([[40,60],[196,44],[352,96],[150,120],[300,36]], ([x,y]) => Math.abs(x-sx) < 64 ? '' : C(x,y,4,K.pale));
-    if(time === 'diamonds') return C(sx, sy, 52, dayColor);
-    if(time === 'hearts') return C(sx, low - 6, 50, dayColor) + G(`translate(${sx} ${low - 6})`, many([-60,-30,0,30,60], a => `<path d="M0 -66V-82" stroke="${dayColor}" stroke-width="10" stroke-linecap="round" transform="rotate(${a})"/>`));
-    return C(sx, low - 34, 74, dayColor);
+    if(time === 'spades') return M('sky', moon(sx, sy, 1.08, K.pale)) + many([[40,60],[196,44],[352,96],[150,120],[300,36]], ([x,y]) => Math.abs(x-sx) < 64 ? '' : M('star', C(x,y,4,K.pale)));
+    if(time === 'diamonds') return M('sky', C(sx, sy, 52, dayColor));
+    if(time === 'hearts') return M('sky', C(sx, low - 6, 50, dayColor) + G(`translate(${sx} ${low - 6})`, many([-60,-30,0,30,60], a => `<path d="M0 -66V-82" stroke="${dayColor}" stroke-width="10" stroke-linecap="round" transform="rotate(${a})"/>`)));
+    return M('sky', C(sx, low - 34, 74, dayColor));
   }
   const SCENES = {
     A: (t,n) => skyObject(t,282,112,262,K.pale) + P('M0 300Q90 210 200 280T390 250V420H0Z', K.rose)
@@ -119,7 +123,7 @@ const ART = (() => {
     '4': (t,n) => skyObject(t,t==='diamonds'||n?300:204,t==='diamonds'||n?84:108,258,t==='spades'?K.pale:K.pale) + P('M0 306Q120 262 220 292T390 276V420H0Z', K.leaf)
       + tree(232,322,.62,K.moss,K.navy) + tree(78,368,1.46,K.green,K.navy) + tree(322,366,1.3,K.sand,K.navy)
       + P('M0 366Q130 334 236 360T390 350V420H0Z', K.deep) + G('translate(214 392)', S('M0 14V-4',K.white,12) + P('M-22 0A22 20 0 0 1 22 0Z',K.pink)),
-    '5': (t,n) => (t==='spades' ? skyObject(t,204,84,300,K.pale) : t==='diamonds' ? C(204,70,40,K.yellow) : C(204,t==='hearts'?196:150,t==='hearts'?46:62,t==='hearts'?K.pale:K.sand))
+    '5': (t,n) => (t==='spades' ? skyObject(t,204,84,300,K.pale) : M('sky', t==='diamonds' ? C(204,70,40,K.yellow) : C(204,t==='hearts'?196:150,t==='hearts'?46:62,t==='hearts'?K.pale:K.sand)))
       + G('translate(70 440) rotate(-16)', frond(270,5,34,K.leaf,.2)) + G('translate(330 440) rotate(14)', frond(290,5,34,n?K.lilac:K.blue,-.2))
       + G('translate(196 430) rotate(4)', leaf(K.lime,K.yellow)) + G('translate(300 380)', flower(56,6,K.pink,K.yellow)) + G('translate(72 396)', flower(44,5,K.pink,K.yellow)),
     '6': (t,n) => skyObject(t,92,110,262,t==='spades'?K.pale:K.pale) + P('M0 300Q120 246 220 284T390 258V420H0Z', K.white)
@@ -301,7 +305,7 @@ const ART = (() => {
     const art = card.rank === '8' && card.suit === 'hearts'
       ? G('translate(205 138) rotate(62) scale(1.02)', glider(K.white,K.navy,K.rose,K.yellow,K.sky))
       : G('translate(200 158) scale(2.25) rotate(-4)', promptArt('desc', card.rank, red, 'hero'));
-    return G('translate(60 390) rotate(-6)', frond(330,5,30,K.leaf,.2)) + G('translate(345 380) rotate(10)', frond(300,5,30,K.rose,-.2)) + art;
+    return G('translate(60 390) rotate(-6)', frond(330,5,30,K.leaf,.2)) + G('translate(345 380) rotate(10)', frond(300,5,30,K.rose,-.2)) + M('bob', art);
   }
   const cardBack = P('M-61 -87H61V87H-61Z',K.yellow) + G('translate(0 84)', frond(150,5,14,K.sand,.02,1.1)) + C(0,-4,30,K.navy) + G('translate(0 -4) scale(.36) translate(-106 -101)', amoeba(K.white,K.navy,K.yellow,K.sky));
 
@@ -313,6 +317,6 @@ const ART = (() => {
   };
 
   return { K, SUIT, title, plants, hero, scene, biomeTheme, biomeTiles, promptArt, FRAME_ART,
-    cardBack, frond, amoeba, place:G, ROLE_ART, ENV, SEASON, DETAIL, TIME };
+    cardBack, frond, amoeba, place:G, part:M, ROLE_ART, ENV, SEASON, DETAIL, TIME };
 })();
 if(typeof module !== 'undefined') module.exports = ART;
